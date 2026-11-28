@@ -8,7 +8,9 @@ import pytest
 from docx import Document
 
 from app.config import settings
-from app.deliverables import _PLACEHOLDER_RE, _document_check, _pandoc_convert, strip_comments
+from app.deliverables import (
+    _PLACEHOLDER_RE, _docx_text, _document_check, _link_text, _pandoc_convert, strip_comments,
+)
 
 FIX = Path(__file__).parent / "fixtures" / "documents"
 TEMPLATE = Path(settings.TEMPLATES_DIR) / "resume_template.docx"
@@ -125,6 +127,116 @@ def test_check_sees_contact_details_inside_links(hidden, kind):
     base = _text("experienced", "resume")
     assert check(base) is None
     assert check(base + "\n" + hidden + "\n") == kind
+
+
+@pytest.mark.parametrize("hidden,kind", [
+    # entity-encoded schemes and details
+    ('<a href="&#109;&#97;&#105;&#108;&#116;&#111;&#58;other.person&#x40;elsewhere.test">x</a>', "email"),
+    ("other.person&commat;elsewhere.test", "email"),
+    ('<a href="&#x74;&#x65;&#x6c;:512&#x35;550199">Call</a>', "phone"),
+    # percent-encoded, nested (double/triple) and mixed with entities
+    ("[Write](mailto:other.person%2540elsewhere.test)", "email"),
+    ("[Write](mailto:other.person%252540elsewhere.test)", "email"),
+    ("[Write](mailto:other.person&#37;40elsewhere.test)", "email"),
+    ("[Call](tel:%2B1%20512%20555%200199)", "phone"),
+    # Markdown inline, reference-style, escaped and emphasis-split
+    ("[reach me](mailto:other.person@elsewhere.test)", "email"),
+    ("[reach me][c]\n\n[c]: mailto:other.person@elsewhere.test", "email"),
+    ("other.person\\@elsewhere.test", "email"),
+    ("other.person@**elsewhere**.test", "email"),
+    ("other.person@<b></b>elsewhere.test", "email"),
+    # ordinary HTTPS destinations and other attributes carrying a detail
+    ("[Portfolio](https://portfolio.test/contact?email=other.person@elsewhere.test)", "email"),
+    ("[Portfolio](https://portfolio.test/u/512-555-0199)", "phone"),
+    ('<span title="other.person@elsewhere.test">hi</span>', "email"),
+    ('<img alt="call 512.555.0199" src="x.png">', "phone"),
+    # full-width / invisible-character obfuscation
+    ("other.person\uff20elsewhere.test", "email"),
+    ("512\u200b-555-0199", "phone"),
+    # international format
+    ("+44 20 7946 0958", "phone"),
+    # comments: GAP notes are shown in the cover letter preview
+    ("<!-- GAP: call 512-555-0199 -->", "phone"),
+    ("<!-- GAP: other.person@elsewhere.test -->", "email"),
+])
+def test_check_sees_encoded_and_hidden_contact_details(hidden, kind):
+    session = types.SimpleNamespace(discovery_data={"contact": CANDIDATES["experienced"]["contact"]})
+    check = _document_check(session)
+    base = _text("experienced", "resume")
+    assert check(base) is None
+    assert check(base + "\n" + hidden + "\n") == kind, hidden
+
+
+@pytest.mark.parametrize("ok", [
+    "[max.fernandez@example.test](mailto:max.fernandez@example.test)",
+    "<max.fernandez@example.test>",
+    "[Call](tel:+1-512-555-0147)",
+    "+1 (512) 555-0147",
+    "max.fernandez&#64;example.test",
+    "[LinkedIn](https://linkedin.com/in/example-maximiliano)",
+    "Grew revenue +30% in 2019-2023; +2.5 (2019-2023) NPS",
+    "<!-- GAP: Kubernetes -->",
+])
+def test_check_accepts_confirmed_contact_in_any_form(ok):
+    session = types.SimpleNamespace(discovery_data={"contact": CANDIDATES["experienced"]["contact"]})
+    assert _document_check(session)(_text("experienced", "resume") + "\n" + ok + "\n") is None, ok
+
+
+@pytest.mark.parametrize("src,expected", [
+    ("<other.person@elsewhere.test>", "other.person@elsewhere.test"),
+    ("<mailto:other.person@elsewhere.test>", "mailto:other.person@elsewhere.test"),
+    ("[me](mailto:other.person%40elsewhere.test)", "mailto:other.person@elsewhere.test"),
+    ('[me](tel:+15125550199 "Call me")', "tel:+15125550199"),
+    ("[me][r]\n\n[r]: <tel:512-555-0199>", "tel:512-555-0199"),
+    ('<a href="&#109;ailto:other.person&#64;elsewhere.test">x</a>', "mailto:other.person@elsewhere.test"),
+    ("<a href='tel:%2B1%20512%20555%200199'>x</a>", "tel:+1 512 555 0199"),
+    ('<a data-contact="other.person@elsewhere.test" href="https://ok.test">x</a>', "other.person@elsewhere.test"),
+])
+def test_link_text_extracts_and_decodes_destinations(src, expected):
+    assert expected in _link_text(src).splitlines()
+
+
+@pytest.mark.parametrize("link,kind", [
+    ("[Write](mailto:other.person@elsewhere.test)", "email"),
+    ("<a href='tel:5125550199'>Call</a>", "phone"),
+    ("[Write](mailto:max.fernandez@example.test)", None),
+    ("<a href='tel:+1-512-555-0147'>Call</a>", None),
+])
+def test_email_and_telephone_links_positive_and_negative(link, kind):
+    session = types.SimpleNamespace(discovery_data={"contact": CANDIDATES["experienced"]["contact"]})
+    assert _document_check(session)(_text("experienced", "resume") + "\n" + link + "\n") == kind
+
+
+def test_check_keeps_omitted_fields_out():
+    """Phone omitted by the candidate: even the old number (e.g. from the upload) is rejected."""
+    contact = {"email": "tessa.okonkwo@example.test", "phone": "(713) 555-0110", "omitted": ["phone"]}
+    check = _document_check(types.SimpleNamespace(discovery_data={"contact": contact}))
+    assert check("Tessa — tessa.okonkwo@example.test") is None
+    assert check("Tessa — (713) 555-0110") == "phone"
+    assert check("[Call](tel:7135550110)") == "phone"
+
+
+def test_docx_hyperlink_destinations_are_checked(tmp_path):
+    """A link whose text is innocent still carries its destination in the DOCX rels."""
+    session = types.SimpleNamespace(discovery_data={"contact": CANDIDATES["experienced"]["contact"]})
+    check = _document_check(session)
+    src = tmp_path / "r.md"
+    src.write_text(_text("experienced", "resume") + "\n[My site](mailto:other.person@elsewhere.test)\n",
+                   encoding="utf-8")
+    out = tmp_path / "r.docx"
+    _pandoc_convert(src, out, TEMPLATE)
+    text = _docx_text(out)
+    assert "elsewhere.test" in text  # the relationship target was extracted
+    assert check(text) == "email"
+    clean = tmp_path / "c.docx"
+    _pandoc_convert(_write(tmp_path, "c.md", _text("experienced", "resume")), clean, TEMPLATE)
+    assert check(_docx_text(clean)) is None
+
+
+def _write(tmp_path, name, content) -> Path:
+    p = tmp_path / name
+    p.write_text(content, encoding="utf-8")
+    return p
 
 
 @pytest.mark.parametrize("level", list(CANDIDATES))

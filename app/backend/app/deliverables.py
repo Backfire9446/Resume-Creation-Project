@@ -9,6 +9,8 @@ retaken after the stale window never publishes files or records status.
 """
 
 import asyncio
+import contextlib
+import fcntl
 import hashlib
 import html
 import json
@@ -17,8 +19,12 @@ import os
 import re
 import shutil
 import subprocess
+import time
+import unicodedata
 import urllib.parse
 import uuid
+import zipfile
+from html.parser import HTMLParser
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -89,10 +95,15 @@ async def claim_generation(
     """
     result = await db.execute(
         text(
+            # clock_timestamp(), not now(): now() is the transaction start, so a long or reused
+            # transaction could hand out an old token. GREATEST(...) keeps tokens strictly
+            # increasing per session even if the clock steps back, so a retake never reuses one.
             "UPDATE sessions SET generation_status='running', generation_error=NULL, "
-            "generation_started_at=now(), generation_kind=:kind, generation_posting_id=:pid WHERE id=:id AND (generation_status <> 'running' "
+            "generation_started_at=GREATEST(clock_timestamp(), "
+            "COALESCE(generation_started_at, '-infinity'::timestamptz) + interval '1 microsecond'), "
+            "generation_kind=:kind, generation_posting_id=:pid WHERE id=:id AND (generation_status <> 'running' "
             "OR generation_started_at IS NULL "
-            f"OR generation_started_at < now() - interval '{STALE_CLAIM_MINUTES} minutes') "
+            f"OR generation_started_at < clock_timestamp() - interval '{STALE_CLAIM_MINUTES} minutes') "
             "RETURNING generation_started_at"
         ),
         {"id": session_id, "kind": kind, "pid": posting_id},
@@ -128,7 +139,9 @@ async def wait_for_generation_tasks(timeout: float = 120) -> None:
         )
 
 
-async def _guarded(session_id: uuid.UUID, work, claim=None) -> None:
+async def _guarded(session_id: uuid.UUID, work, claim) -> None:
+    """Run one generation and record its failure, fenced by `claim` (required: every run
+    comes from claim_generation, so a run whose claim was retaken can't overwrite status)."""
     try:
         await work
         await _drop_dir_if_session_gone(session_id)
@@ -153,26 +166,26 @@ async def _guarded(session_id: uuid.UUID, work, claim=None) -> None:
     await _drop_dir_if_session_gone(session_id)
     try:
         async with async_session() as db:
-            if claim is None:
-                await db.execute(
-                    update(Session)
-                    .where(Session.id == session_id)
-                    .values(generation_status="failed", generation_error=msg[:500])
-                )
-            else:  # a superseded run must not overwrite the newer run's status
-                await db.execute(
-                    text(
-                        "UPDATE sessions SET generation_status='failed', generation_error=:msg "
-                        f"WHERE id=:id AND {_OWNS_CLAIM_SQL}"
-                    ),
-                    {"msg": msg[:500], "id": session_id, "claim": claim},
-                )
+            # a superseded run must not overwrite the newer run's status
+            await db.execute(
+                text(
+                    "UPDATE sessions SET generation_status='failed', generation_error=:msg "
+                    f"WHERE id=:id AND {_OWNS_CLAIM_SQL}"
+                ),
+                {"msg": msg[:500], "id": session_id, "claim": claim},
+            )
             await db.commit()
     except Exception as exc:
         log.error("could not record generation failure session=%s: %s", session_id, type(exc).__name__)
 
 
-INTERRUPTED_MSG = "Document generation was interrupted (the server restarted). Try again."
+def interrupted_msg() -> str:
+    """Shown when a run outlives the stale window. Not a claim that the server restarted:
+    the run may still be working (and may still publish if nobody retries)."""
+    return (
+        f"Document generation didn't finish within {STALE_CLAIM_MINUTES} minutes and may have "
+        "been interrupted. Try again."
+    )
 
 
 async def expire_stale_generations(db) -> None:
@@ -184,9 +197,9 @@ async def expire_stale_generations(db) -> None:
         text(
             "UPDATE sessions SET generation_status='failed', generation_error=:msg "
             "WHERE generation_status='running' AND (generation_started_at IS NULL "
-            f"OR generation_started_at < now() - interval '{STALE_CLAIM_MINUTES} minutes')"
+            f"OR generation_started_at < clock_timestamp() - interval '{STALE_CLAIM_MINUTES} minutes')"
         ),
-        {"msg": INTERRUPTED_MSG},
+        {"msg": interrupted_msg()},
     )
     await db.commit()
 
@@ -230,8 +243,10 @@ async def _stage_text(
     try:
         head, _, reused = cache.read_text(encoding="utf-8").partition("\n")
         if head == digest and reused.strip():
-            path.write_text(reused, encoding="utf-8")
-            return reused
+            if check is None or not check(reused):  # cached under an older check? recheck
+                path.write_text(reused, encoding="utf-8")
+                return reused
+            cache.unlink(missing_ok=True)
     except OSError:
         pass
     content = await _generate_with_claude(system, user)
@@ -335,10 +350,10 @@ def _require_files(items) -> None:
             raise DocumentError("A generated file was missing or empty. Try again.")
 
 
-async def _commit_set(session_id, items, *, kind, posting_id, replace_base, mark_generated, claim=None):
+async def _commit_set(session_id, items, *, kind, posting_id, replace_base, mark_generated, claim):
     """Move staged files into place and swap DB rows in one transaction.
 
-    With a claim, the session row is locked first and the run must still own it, so a
+    The session row is locked first and the run must still own its claim, so a
     superseded run can never move files or replace the newer run's documents.
     """
     if not await _session_exists(session_id):
@@ -349,13 +364,12 @@ async def _commit_set(session_id, items, *, kind, posting_id, replace_base, mark
     old_paths: list[str] = []
     try:
         async with async_session() as db:
-            if claim is not None:
-                owned = (await db.execute(
-                    text(f"SELECT 1 FROM sessions WHERE id=:id AND {_OWNS_CLAIM_SQL} FOR UPDATE"),
-                    {"id": session_id, "claim": claim},
-                )).first()
-                if owned is None:
-                    raise _Superseded()
+            owned = (await db.execute(
+                text(f"SELECT 1 FROM sessions WHERE id=:id AND {_OWNS_CLAIM_SQL} FOR UPDATE"),
+                {"id": session_id, "claim": claim},
+            )).first()
+            if owned is None:
+                raise _Superseded()
             rows: list[Deliverable] = []
             for it in items:
                 did = uuid.uuid4()
@@ -392,20 +406,65 @@ async def _commit_set(session_id, items, *, kind, posting_id, replace_base, mark
             pass
 
 
+_ATTEMPT_LOCK = ".attempt.lock"
+_held_locks: dict[Path, int] = {}
+
+
+def _lock_if_abandoned(attempt: Path) -> int | None:
+    """Return a held lock fd if no worker holds this attempt, else None.
+
+    Each live attempt holds an exclusive flock on its lock file for its whole life, and
+    the kernel drops it when the worker finishes or the process dies. So a lock we can
+    take means nobody is using the directory. Never creates the lock file: a directory
+    without one is only treated as abandoned once it is older than the stale window.
+    """
+    try:
+        fd = os.open(attempt / _ATTEMPT_LOCK, os.O_RDWR)
+    except FileNotFoundError:
+        return -1 if _older_than_stale(attempt) else None
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _older_than_stale(p: Path) -> bool:
+    try:
+        return time.time() - p.stat().st_mtime > STALE_CLAIM_MINUTES * 60
+    except OSError:
+        return False
+
+
 def _staging(session_id, run: str) -> Path:
-    """A fresh directory for this attempt, seeded with earlier attempts' reusable text.
+    """A fresh, locked directory for this attempt, seeded with earlier attempts' reusable text.
 
     Attempts never share a directory, so an expired run still working can't touch a
-    retry's files. Only the atomically written *.cache files are copied (newest wins).
+    retry's files. Only the atomically written *.cache files are copied (newest wins);
+    reuse revalidates them. Abandoned attempts (lock free) are removed once copied, so
+    staging stays bounded; a live attempt (lock held) is never touched.
     """
     root = session_dir(session_id) / ".staging" / run
-    stage = root / uuid.uuid4().hex[:12]
-    stage.mkdir(parents=True, exist_ok=True)
+    for _ in range(5):  # another attempt's cleanup may rmdir an empty root under us
+        stage = root / uuid.uuid4().hex[:12]
+        try:
+            stage.mkdir(parents=True)
+            break
+        except FileNotFoundError:
+            continue
+    else:
+        raise DocumentError("Could not prepare a working folder for the documents. Try again.")
+    fd = os.open(stage / _ATTEMPT_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    _held_locks[stage] = fd
     try:
-        earlier = sorted((p for p in root.iterdir() if p.is_dir() and p != stage),
-                         key=lambda p: p.stat().st_mtime)
+        entries = [p for p in root.iterdir() if p != stage]
     except OSError:
-        earlier = []
+        entries = []
+    earlier = sorted((p for p in entries if p.is_dir()), key=lambda p: p.stat().st_mtime)
     for prev in earlier:
         for f in prev.glob("*.cache"):
             try:
@@ -414,17 +473,49 @@ def _staging(session_id, run: str) -> Path:
                 os.replace(tmp, stage / f.name)
             except OSError:
                 pass
+    for prev in earlier:
+        lock = _lock_if_abandoned(prev)
+        if lock is None:
+            continue
+        shutil.rmtree(prev, ignore_errors=True)
+        if lock >= 0:
+            os.close(lock)
+    for loose in entries:  # files from the pre-attempt layout
+        if not loose.is_dir() and _older_than_stale(loose):
+            loose.unlink(missing_ok=True)
     return stage
 
 
-def _clear_staging(stage: Path) -> None:
-    """After a published run: drop every attempt for this run, then .staging if empty."""
-    root = stage.parent
-    shutil.rmtree(root, ignore_errors=True)
+def _release_staging(stage: Path, *, remove: bool) -> None:
+    """End this attempt. `remove` drops its directory (published or superseded); a failed
+    attempt keeps it so a retry can reuse its checked text. Only this attempt's directory
+    is ever removed; parents go only if empty (rmdir is atomic and refuses non-empty)."""
     try:
-        root.parent.rmdir()  # only if now empty
-    except OSError:
-        pass
+        if remove:
+            shutil.rmtree(stage, ignore_errors=True)
+            for parent in (stage.parent, stage.parent.parent):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+    finally:
+        fd = _held_locks.pop(stage, None)
+        if fd is not None:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def _attempt(session_id, run: str):
+    stage = _staging(session_id, run)
+    remove = False
+    try:
+        yield stage
+        remove = True
+    except _Superseded:
+        remove = True
+        raise
+    finally:
+        _release_staging(stage, remove=remove)
 
 
 async def _session_exists(session_id) -> bool:
@@ -457,7 +548,7 @@ def _candidate_name(session: Session) -> str:
 # ------------------------------------------------------------------ base set
 
 
-async def _generate_base(session_id: uuid.UUID, claim=None) -> None:
+async def _generate_base(session_id: uuid.UUID, claim) -> None:
     session = await _load_session(session_id)
     files = _load_system_files()
 
@@ -471,72 +562,72 @@ async def _generate_base(session_id: uuid.UUID, claim=None) -> None:
     output_formats = files.get("system_output_formats", "")
     name = _candidate_name(session)
 
-    stage = _staging(session_id, "base")
+    with _attempt(session_id, "base") as stage:
 
-    if approved:
-        # The candidate approved this text: it is the resume, verbatim (comments aside).
-        resume_md = strip_comments(approved).strip() + "\n"
-        if check(resume_md):
-            raise DocumentError(
-                "The resume included contact details or placeholders that weren't confirmed."
+        if approved:
+            # The candidate approved this text: it is the resume, verbatim (comments aside).
+            resume_md = strip_comments(approved).strip() + "\n"
+            if check(resume_md):
+                raise DocumentError(
+                    "The resume included contact details or placeholders that weren't confirmed."
+                )
+            (stage / "resume.md").write_text(resume_md, encoding="utf-8")
+            (stage / "resume.inputs.sha256").unlink(missing_ok=True)
+            prep_user = f"Generate interview prep based on these facts:\n\n{snapshot}"
+            score_user = f"Evaluate this resume and generate a score card:\n{resume_md}"
+        else:
+            resume_md = await _stage_text(
+                stage, "resume", ".md", "resume",
+                f"You are a resume writer. Generate a complete resume in markdown.\n\n{rules}\n\n{output_formats}\n\n{HEADER_RULE}\n\n{FACT_RULES}",
+                f"Generate the final resume based on these facts:\n\n{snapshot}",
+                check=check,
             )
-        (stage / "resume.md").write_text(resume_md, encoding="utf-8")
-        (stage / "resume.inputs.sha256").unlink(missing_ok=True)
-        prep_user = f"Generate interview prep based on these facts:\n\n{snapshot}"
-        score_user = f"Evaluate this resume and generate a score card:\n{resume_md}"
-    else:
-        resume_md = await _stage_text(
-            stage, "resume", ".md", "resume",
-            f"You are a resume writer. Generate a complete resume in markdown.\n\n{rules}\n\n{output_formats}\n\n{HEADER_RULE}\n\n{FACT_RULES}",
-            f"Generate the final resume based on these facts:\n\n{snapshot}",
+            prep_user = f"Generate interview prep based on these facts:\n\n{snapshot}\n\nResume:\n{resume_md}"
+            score_user = f"Evaluate this resume and generate a score card:\n{resume_md}"
+        await _to_docx(
+            stage / "resume.md", stage / "resume.docx",
+            compact_resume=session.experience_level == "early_career",
+        )
+
+        await _stage_text(
+            stage, "prep", ".md", "interview prep guide",
+            f"You are an interview coach. Generate an interview prep guide.\n\n{output_formats}\n\n{FACT_RULES}",
+            prep_user,
             check=check,
         )
-        prep_user = f"Generate interview prep based on these facts:\n\n{snapshot}\n\nResume:\n{resume_md}"
-        score_user = f"Evaluate this resume and generate a score card:\n{resume_md}"
-    await _to_docx(
-        stage / "resume.md", stage / "resume.docx",
-        compact_resume=session.experience_level == "early_career",
-    )
 
-    await _stage_text(
-        stage, "prep", ".md", "interview prep guide",
-        f"You are an interview coach. Generate an interview prep guide.\n\n{output_formats}\n\n{FACT_RULES}",
-        prep_user,
-        check=check,
-    )
+        profile = files.get(f"profile_{session.profile_slug}", "") if session.profile_slug else ""
+        matrix_facts = snapshot if approved else f"{snapshot}\n\nResume:\n{resume_md}"
+        await _stage_text(
+            stage, "matrix", ".html", "skills matrix",
+            f"Generate a skills matrix as a complete HTML file with embedded CSS.\n\n{output_formats}\n\nProfile:\n{profile}\n\n{FACT_RULES}",
+            f"Generate the skills matrix based on:\n\n{matrix_facts}",
+            check=check,
+        )
 
-    profile = files.get(f"profile_{session.profile_slug}", "") if session.profile_slug else ""
-    matrix_facts = snapshot if approved else f"{snapshot}\n\nResume:\n{resume_md}"
-    await _stage_text(
-        stage, "matrix", ".html", "skills matrix",
-        f"Generate a skills matrix as a complete HTML file with embedded CSS.\n\n{output_formats}\n\nProfile:\n{profile}\n\n{FACT_RULES}",
-        f"Generate the skills matrix based on:\n\n{matrix_facts}",
-        check=check,
-    )
+        await _stage_text(
+            stage, "score", ".md", "score card",
+            f"You are a resume evaluator. Generate a score card.\n\n{output_formats}\n\n{FACT_RULES}",
+            score_user,
+            check=check,
+        )
 
-    await _stage_text(
-        stage, "score", ".md", "score card",
-        f"You are a resume evaluator. Generate a score card.\n\n{output_formats}\n\n{FACT_RULES}",
-        score_user,
-        check=check,
-    )
-
-    items = [
-        dict(type="resume_md", ext=".md", staged=stage / "resume.md",
-             filename=download_name(name, "Resume_FINAL", ".md")),
-        dict(type="resume_docx", ext=".docx", staged=stage / "resume.docx",
-             filename=download_name(name, "Resume_FINAL", ".docx")),
-        dict(type="interview_prep_md", ext=".md", staged=stage / "prep.md",
-             filename=download_name(name, "Interview_Prep", ".md")),
-        dict(type="skills_matrix_html", ext=".html", staged=stage / "matrix.html",
-             filename=download_name(name, "Skills_Matrix", ".html")),
-        dict(type="score_card_md", ext=".md", staged=stage / "score.md",
-             filename=download_name(name, "Score_Card", ".md")),
-    ]
-    _require_files(items)
-    await _commit_set(session_id, items, kind="base", posting_id=None,
-                      replace_base=True, mark_generated=True, claim=claim)
-    _clear_staging(stage)
+        items = [
+            dict(type="resume_md", ext=".md", staged=stage / "resume.md",
+                 filename=download_name(name, "Resume_FINAL", ".md")),
+            dict(type="resume_docx", ext=".docx", staged=stage / "resume.docx",
+                 filename=download_name(name, "Resume_FINAL", ".docx")),
+            dict(type="interview_prep_md", ext=".md", staged=stage / "prep.md",
+                 filename=download_name(name, "Interview_Prep", ".md")),
+            dict(type="skills_matrix_html", ext=".html", staged=stage / "matrix.html",
+                 filename=download_name(name, "Skills_Matrix", ".html")),
+            dict(type="score_card_md", ext=".md", staged=stage / "score.md",
+                 filename=download_name(name, "Score_Card", ".md")),
+        ]
+        _require_files(items)
+        _final_check(items, check)
+        await _commit_set(session_id, items, kind="base", posting_id=None,
+                          replace_base=True, mark_generated=True, claim=claim)
 
 
 HEADER_RULE = (
@@ -591,11 +682,6 @@ def _contact(session) -> tuple[dict, list[str]]:
     fields = {k: v for k, v in c.items() if k in CONTACT_FIELDS_LISTED and isinstance(v, str) and v.strip()
               and k not in omitted}
     return fields, [o for o in omitted if o in CONTACT_FIELDS_LISTED]
-
-
-def _phone_digits(s: str) -> str:
-    d = re.sub(r"\D", "", s)
-    return d[-10:] if len(d) >= 10 else d
 
 
 def _answer_text(v) -> str:
@@ -678,41 +764,160 @@ def _snapshot_for(session, messages: list[str]) -> str:
     return build_fact_snapshot(session, None if getattr(session, "approved_resume", None) else messages)
 
 
-def _visible_text(content: str) -> str:
-    t = re.sub(r"(?is)<(style|script)\b.*?</\1>", " ", content)
-    return html.unescape(re.sub(r"<[^>]+>", "\n", t))
+_INVISIBLE_RE = re.compile("[\u00ad\u200b-\u200f\u2060-\u2064\ufeff]")
+_MD_ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
+_DATA_URI_RE = re.compile(r"data:[\w/+.-]+;base64,[A-Za-z0-9+/=\s]+", re.IGNORECASE)
+_TAG_RE = re.compile(r"<[^<>]*>")
+# International numbers written with a country code ("+44 20 7946 0958"); the digit
+# count is checked separately so "+30%" or "+2.5" never qualify.
+_INTL_PHONE_RE = re.compile(r"(?<![\w+])\+\d{1,3}[ \-(][\d ()\-.]{5,}\d(?!\d)")
+
+
+def _decode_fully(t: str) -> str:
+    """Undo every layer a link or attribute might hide a detail behind, to a fixed point:
+    HTML entities, percent-encoding (nested too), Markdown backslash escapes, compatibility
+    characters (full-width digits and @) and invisible characters."""
+    for _ in range(8):
+        u = html.unescape(t)
+        u = urllib.parse.unquote(u)
+        u = unicodedata.normalize("NFKC", u)
+        u = _INVISIBLE_RE.sub("", u)
+        u = _MD_ESCAPE_RE.sub(r"\1", u)
+        if u == t:
+            break
+        t = u
+    return t
+
+
+class _AttributeCollector(HTMLParser):
+    """Collects every attribute value (href, src, title, alt, data-*, ...); the parser
+    decodes entities in them. Never fetches or executes anything."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.values: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        self.values += [v for _k, v in attrs if v]
+
+    handle_startendtag = handle_starttag
+
+
+_MD_INLINE_LINK_RE = re.compile(r"\]\(\s*<?([^()\s<>]+(?:\([^()\s]*\))?[^()\s<>]*)>?")
+_MD_REF_DEF_RE = re.compile(r"^ {0,3}\[[^\]\n]+\]:[ \t]*<?(\S+?)>?(?:\s|$)", re.MULTILINE)
+_MD_AUTOLINK_RE = re.compile(r"<((?:[a-z][a-z0-9+.\-]{1,31}:|[^<>\s@]+@)[^<>\s]*)>", re.IGNORECASE)
 
 
 def _link_text(content: str) -> str:
-    """Contact details hidden inside tags: Markdown autolinks and mailto:/tel: targets."""
-    t = re.sub(r"(?is)<(style|script)\b.*?</\1>", " ", content)
-    parts = re.findall(r"<([^<>\s]+@[^<>\s]+)>", t)
-    parts += re.findall(r"(?i)(?:mailto|tel):([^\"'\s>)]+)", t)
-    return html.unescape(urllib.parse.unquote("\n".join(parts)))
+    """Every link destination and attribute value, decoded: Markdown inline links,
+    reference definitions and autolinks, and all HTML attribute values. A link's
+    destination is published (Markdown preview, DOCX hyperlink) even when its text is
+    innocent, so it is checked like visible text."""
+    parts = (_MD_INLINE_LINK_RE.findall(content) + _MD_REF_DEF_RE.findall(content)
+             + _MD_AUTOLINK_RE.findall(content))
+    collector = _AttributeCollector()
+    try:
+        collector.feed(content)
+        collector.close()
+    except Exception:  # malformed markup: the full-source scan still covers it
+        pass
+    return _decode_fully("\n".join(parts + collector.values))
+
+
+def _contact_corpus(content: str) -> tuple[str, str]:
+    """(full, joined) views of everything a reader or a link could reveal.
+
+    `full` is the decoded source with comments, tag attributes, Markdown link targets,
+    reference definitions and autolinks all left in place, so nothing hides by being
+    markup. `joined` also drops tags and emphasis, catching an address split by markup
+    (jane@<b></b>example.com); it is used for emails only, since joining table cells
+    can fabricate digit runs.
+    """
+    content = _DATA_URI_RE.sub(" ", content)
+    full = _decode_fully(content) + "\n" + _link_text(content)
+    joined = re.sub(r"[*`]", "", _TAG_RE.sub("", full))
+    return full, joined
+
+
+def _docx_text(path: Path) -> str:
+    """Text runs (paragraph by paragraph), field codes and relationship targets
+    (hyperlink destinations) of a generated Word file."""
+    out: list[str] = []
+    try:
+        with zipfile.ZipFile(path) as z:
+            for name in z.namelist():
+                if name.startswith("word/_rels/") and name.endswith(".rels"):
+                    out += re.findall(r'Target="([^"]*)"', z.read(name).decode("utf-8", "replace"))
+                elif re.fullmatch(r"word/(document|header\d*|footer\d*|footnotes|endnotes|comments)\.xml", name):
+                    xml = z.read(name).decode("utf-8", "replace")
+                    for para in re.findall(r"<w:p[ >].*?</w:p>", xml, re.DOTALL):
+                        runs = re.findall(r"<w:(?:t|instrText)(?:\s[^>]*)?>([^<]*)</w:(?:t|instrText)>", para)
+                        out.append("".join(runs))
+    except (zipfile.BadZipFile, OSError, KeyError) as e:
+        raise DocumentError("A generated Word file could not be read back. Try again.") from e
+    return "\n".join(out)
 
 
 def _document_check(session):
-    """Return check(content) -> problem|None for generated Markdown/HTML."""
+    """Return check(content) -> problem|None for generated Markdown/HTML/extracted DOCX text.
+
+    The problem is a reason code only ("email", "phone", ...): the detail itself is never
+    returned, logged or shown. Comments are scanned too, since GAP notes are shown to the
+    admin in the cover letter preview.
+    """
     fields, _omitted = _contact(session)
-    emails = {fields["email"].strip().lower()} if "email" in fields else set()
-    phones = {_phone_digits(fields["phone"])} if "phone" in fields else set()
+    emails = {_decode_fully(fields["email"]).strip().lower()} if "email" in fields else set()
+    phones = {re.sub(r"\D", "", fields["phone"])} if "phone" in fields else set()
+    phones.discard("")
+    # Confirmed non-phone/email values (a LinkedIn URL with digits, say) are removed
+    # before scanning so they can't look like an unconfirmed number.
+    confirmed = sorted(
+        {_decode_fully(v).strip().lower() for k, v in fields.items() if k not in ("email", "phone")},
+        key=len, reverse=True,
+    )
+
+    def phone_ok(m: str) -> bool:
+        d = re.sub(r"\D", "", m)
+        return any(d == p or (len(d) >= 10 and len(p) >= 10 and d[-10:] == p[-10:]) for p in phones)
 
     def check(content: str) -> str | None:
         if _MARKER_RE.search(content):
             return "internal marker"
-        text = strip_comments(content)
-        if _PLACEHOLDER_RE.search(text):
+        if _PLACEHOLDER_RE.search(strip_comments(content)):
             return "placeholder"
-        visible = _visible_text(text) + "\n" + _link_text(text)
-        for m in _EMAIL_RE.findall(visible):
-            if m.lower() not in emails:
+        full, joined = _contact_corpus(content)
+        if _MARKER_RE.search(full):
+            return "internal marker"
+        full_l, joined_l = full.lower(), joined.lower()
+        for v in confirmed:
+            if len(v) >= 4:
+                full_l, joined_l = full_l.replace(v, " "), joined_l.replace(v, " ")
+        for m in _EMAIL_RE.findall(full_l) + _EMAIL_RE.findall(joined_l):
+            if m.strip(".").lower() not in emails:
                 return "email"
-        for m in _PHONE_RE.findall(visible):
-            if _phone_digits(m) not in phones:
+        for m in _PHONE_RE.findall(full_l):
+            if not phone_ok(m):
+                return "phone"
+        for m in _INTL_PHONE_RE.findall(full_l):
+            if 8 <= len(re.sub(r"\D", "", m)) <= 15 and not phone_ok(m):
                 return "phone"
         return None
 
     return check
+
+
+def _final_check(items, check) -> None:
+    """Check every file exactly as it will be published (after comment stripping, the
+    gaps appendix and Word conversion). A failure publishes nothing."""
+    for it in items:
+        p = it["staged"]
+        content = _docx_text(p) if it["ext"] == ".docx" else p.read_text(encoding="utf-8")
+        problem = check(content)
+        if problem:
+            log.warning("final document check failed: %s (%s)", it["type"], problem)
+            raise DocumentError(
+                "A generated document included contact details or placeholders that weren't confirmed."
+            )
 
 
 def _gaps(text: str) -> list[str]:
@@ -746,7 +951,7 @@ async def _base_resume_text(session_id) -> str:
 
 
 async def _generate_targeted(
-    session_id: uuid.UUID, posting_id: uuid.UUID, include_cover_letter: bool, claim=None
+    session_id: uuid.UUID, posting_id: uuid.UUID, include_cover_letter: bool, claim
 ) -> None:
     """A targeted resume variant and optional cover letter for one posting."""
     session = await _load_session(session_id)
@@ -765,69 +970,69 @@ async def _generate_targeted(
     company, role, posting_text = posting.company, posting.role, posting.posting_text
     base_resume = await _base_resume_text(session_id)
 
-    stage = _staging(session_id, f"target-{posting_id}")
+    with _attempt(session_id, f"target-{posting_id}") as stage:
 
-    raw_resume = await _stage_text(
-        stage, "resume_raw", ".md", "targeted resume",
-        (
-            f"You are a resume writer specializing in job targeting.\n\n{rules}\n\n{output_formats}\n\n"
-            f"Rules for targeted variants:\n"
-            f"- Rewrite ONLY the Professional Summary section to incorporate keywords and priorities from the job posting\n"
-            f"- Keep ALL other sections (Key Achievements, Experience, Certifications, Core Competencies) exactly as-is\n"
-            f"- Weave keywords naturally — the summary must read like the candidate wrote it, not keyword stuffing\n"
-            f"- Extract 10-15 key terms from the posting and use exact phrases where they fit naturally\n"
-            f"- Flag any keywords the resume doesn't support with a comment: <!-- GAP: [keyword] -->\n"
-            f"- {HEADER_RULE}\n\n{FACT_RULES}\n"
-        ),
-        (
-            f"Job Posting — {company} ({role}):\n\n{wrap_candidate_document(posting_text)}\n\n"
-            f"Base Resume:\n\n{base_resume if base_resume else snapshot}\n\n"
-            f"Generate the targeted resume variant. Rewrite only the Summary."
-        ),
-        check=check,
-    )
-    # GAP comments are for us, not the candidate: drop them from the resume, keep the list.
-    gaps = _gaps(raw_resume)
-    (stage / "resume.md").write_text(strip_comments(raw_resume).strip() + "\n", encoding="utf-8")
-    await _to_docx(
-        stage / "resume.md", stage / "resume.docx",
-        compact_resume=session.experience_level == "early_career",
-    )
-
-    items = [
-        dict(type="resume_targeted_md", ext=".md", staged=stage / "resume.md",
-             filename=download_name(name, "Resume", ".md", company, role)),
-        dict(type="resume_targeted_docx", ext=".docx", staged=stage / "resume.docx",
-             filename=download_name(name, "Resume", ".docx", company, role)),
-    ]
-
-    if include_cover_letter:
-        cover = await _stage_text(
-            stage, "cover", ".md", "cover letter",
-            f"You are a cover letter writer.\n\n{output_formats}\n\n{HEADER_RULE}\n\n{FACT_RULES}",
+        raw_resume = await _stage_text(
+            stage, "resume_raw", ".md", "targeted resume",
+            (
+                f"You are a resume writer specializing in job targeting.\n\n{rules}\n\n{output_formats}\n\n"
+                f"Rules for targeted variants:\n"
+                f"- Rewrite ONLY the Professional Summary section to incorporate keywords and priorities from the job posting\n"
+                f"- Keep ALL other sections (Key Achievements, Experience, Certifications, Core Competencies) exactly as-is\n"
+                f"- Weave keywords naturally — the summary must read like the candidate wrote it, not keyword stuffing\n"
+                f"- Extract 10-15 key terms from the posting and use exact phrases where they fit naturally\n"
+                f"- Flag any keywords the resume doesn't support with a comment: <!-- GAP: [keyword] -->\n"
+                f"- {HEADER_RULE}\n\n{FACT_RULES}\n"
+            ),
             (
                 f"Job Posting — {company} ({role}):\n\n{wrap_candidate_document(posting_text)}\n\n"
-                f"Candidate facts:\n\n{snapshot}\n\n"
-                f"Base Resume:\n\n{base_resume}\n\n"
-                f"Write a targeted cover letter for this specific role and company. "
-                f"Follow the cover letter format in the output formats guide exactly."
+                f"Base Resume:\n\n{base_resume if base_resume else snapshot}\n\n"
+                f"Generate the targeted resume variant. Rewrite only the Summary."
             ),
             check=check,
         )
-        await _to_docx(stage / "cover.md", stage / "cover.docx")
-        # The Markdown preview (only) carries the gaps list.
-        preview = strip_comments(cover).strip() + "\n"
-        if gaps:
-            preview += "\n---\n\n**Gaps to address**\n" + "\n".join(f"- {g}" for g in gaps) + "\n"
-        (stage / "cover.preview.md").write_text(preview, encoding="utf-8")
-        items += [
-            dict(type="cover_letter_md", ext=".md", staged=stage / "cover.preview.md",
-                 filename=download_name(name, "Cover_Letter", ".md", company)),
-            dict(type="cover_letter_docx", ext=".docx", staged=stage / "cover.docx",
-                 filename=download_name(name, "Cover_Letter", ".docx", company)),
+        # GAP comments are for us, not the candidate: drop them from the resume, keep the list.
+        gaps = _gaps(raw_resume)
+        (stage / "resume.md").write_text(strip_comments(raw_resume).strip() + "\n", encoding="utf-8")
+        await _to_docx(
+            stage / "resume.md", stage / "resume.docx",
+            compact_resume=session.experience_level == "early_career",
+        )
+
+        items = [
+            dict(type="resume_targeted_md", ext=".md", staged=stage / "resume.md",
+                 filename=download_name(name, "Resume", ".md", company, role)),
+            dict(type="resume_targeted_docx", ext=".docx", staged=stage / "resume.docx",
+                 filename=download_name(name, "Resume", ".docx", company, role)),
         ]
 
-    _require_files(items)
-    await _commit_set(session_id, items, kind="targeted", posting_id=posting_id,
-                      replace_base=False, mark_generated=False, claim=claim)
-    _clear_staging(stage)
+        if include_cover_letter:
+            cover = await _stage_text(
+                stage, "cover", ".md", "cover letter",
+                f"You are a cover letter writer.\n\n{output_formats}\n\n{HEADER_RULE}\n\n{FACT_RULES}",
+                (
+                    f"Job Posting — {company} ({role}):\n\n{wrap_candidate_document(posting_text)}\n\n"
+                    f"Candidate facts:\n\n{snapshot}\n\n"
+                    f"Base Resume:\n\n{base_resume}\n\n"
+                    f"Write a targeted cover letter for this specific role and company. "
+                    f"Follow the cover letter format in the output formats guide exactly."
+                ),
+                check=check,
+            )
+            await _to_docx(stage / "cover.md", stage / "cover.docx")
+            # The Markdown preview (only) carries the gaps list.
+            preview = strip_comments(cover).strip() + "\n"
+            if gaps:
+                preview += "\n---\n\n**Gaps to address**\n" + "\n".join(f"- {g}" for g in gaps) + "\n"
+            (stage / "cover.preview.md").write_text(preview, encoding="utf-8")
+            items += [
+                dict(type="cover_letter_md", ext=".md", staged=stage / "cover.preview.md",
+                     filename=download_name(name, "Cover_Letter", ".md", company)),
+                dict(type="cover_letter_docx", ext=".docx", staged=stage / "cover.docx",
+                     filename=download_name(name, "Cover_Letter", ".docx", company)),
+            ]
+
+        _require_files(items)
+        _final_check(items, check)
+        await _commit_set(session_id, items, kind="targeted", posting_id=posting_id,
+                          replace_base=False, mark_generated=False, claim=claim)

@@ -1,6 +1,6 @@
-# Resume Chat hardening: validation report (2026-11-27)
+# Resume Chat hardening: validation report (2026-11-27, final pass 2026-11-28)
 
-Branch `fix/resume-chat-reliability` (18 commits on `fix/open-items` 326b525, which sits on master 0db0ec4 / PR #7). **Local only: nothing pushed, merged, deployed or migrated.** Plan: `.planning/reliability-hardening-2026-11.md`.
+Branch `fix/resume-chat-reliability` (PR #9, stacked on `fix/open-items` 326b525 / PR #8, which sits on master 0db0ec4 / PR #7). Both PRs are pushed and open; **nothing is merged, deployed or migrated.** The 2026-11-28 final pass (below) is in the working tree, not committed. Plan: `.planning/reliability-hardening-2026-11.md`.
 
 Production code: 24 files, +2,445 / −501. Tests and e2e: 32 files, +4,602.
 
@@ -35,6 +35,24 @@ Production code: 24 files, +2,445 / −501. Tests and e2e: 32 files, +4,602.
   - (Fourth pass) Chat polling read messages and turn state in parallel, so a reply committed between the two reads could stay hidden until reload. The page now reads the session first, then messages (on load and when polling), and a poll already in flight is discarded once polling restarts.
   - (Fifth pass) Interviews already under way at deploy time predate question ids and RESUME markers, so the new rules would strand them (stuck in phase 2, or approval rejected for lack of a captured draft). Migration 0007 now marks existing sessions `legacy_flow`; those may advance and finish the old way (the resume is then written from the interview). New sessions keep the strict rules.
   - (Sixth pass) Retrying an already-answered message failed on the migrated (production) schema: models mapped timestamps as naive while migrations created `timestamptz`, so the idempotency lookup raised instead of returning the saved reply. Models now match the migrations exactly (aware UTC timestamps, `ix_postings_session_id`), and the test suite builds its schema with `alembic upgrade head` instead of `create_all`, so drift fails tests.
+- **Final hardening pass (2026-11-28, on 7016837; each fix has a test that failed first):**
+  - *Staging cleanup could delete another attempt's files.* Publishing removed the whole `.staging/<run>/` directory, including a superseded run's live attempt. Now each attempt holds an exclusive `flock` on its own `.attempt.lock` for its lifetime and removes only its own directory. Parent directories go only via `rmdir`, which is atomic and refuses a non-empty directory. A new attempt copies every earlier attempt's cache, then removes only abandoned ones: either the lock is free (the worker ended or the process died), or there is no lock file and the directory is older than the stale window. A failed attempt keeps its directory for reuse. A published or superseded one removes its own. No migration.
+  - *Claim tokens used `now()`* (transaction start time). Now `GREATEST(clock_timestamp(), previous token + 1 µs)`: tokens strictly increase per session, even across clock steps or long transactions. The stale comparisons use `clock_timestamp()` too.
+  - *Contact check gaps:*
+    - It missed double- or triple-percent-encoded details, entity-encoded schemes (`&#109;ailto:`), backslash-escaped and emphasis-split addresses (`a\@b`, `a@**b**.c`), addresses split by tags, `title`/`alt` attributes, full-width `＠` and zero-width characters, international numbers, and contact details inside comments (GAP notes are shown in the cover letter preview).
+    - The check now decodes to a fixed point (entities, percent-encoding, NFKC, invisible characters, Markdown escapes) and scans the whole source, comments, attributes, link targets and reference definitions included. Confirmed values are allowed in any encoding.
+  - *Cached text skipped the check.* Cached text is now rechecked before reuse; a failing cache is dropped and the document regenerated.
+  - *No final check of the published files.* `_final_check` now checks every file exactly as it will be published (after comment stripping, the gaps appendix and Word conversion), including DOCX text runs, field codes and relationship targets (hyperlink destinations), before the publish transaction. A failure publishes nothing and keeps the previous set. Errors and logs carry reason codes only.
+  - *Dashboard:*
+    - An older candidate-list response could overwrite a newer one. Responses now apply only if newer than the last one applied, so a slow request can't revert newer state and a stream of requests can't starve updates.
+    - A failed refresh right after starting generation meant polling never began. After any start (or a 409), the dashboard polls until a list requested after the start arrives.
+    - Polls could overlap. Each poll is now scheduled only after the previous one finishes.
+    - Try again still retries the stored posting with its saved cover-letter option.
+  - *Ownership is now mandatory.* Every production caller already passed a claim; the only `claim=None` caller was one test. `_guarded`, `_commit_set` and both generators now require a claim, removing the unfenced failure update and the unlocked publish path. A new deterministic test covers an expired run that fails after a retry took over: it can't mark the retry failed.
+  - *Stale-run message.* It no longer asserts a server restart: "Document generation didn't finish within 30 minutes and may have been interrupted. Try again."
+  - *`_link_text()` is structured again.* It extracts all HTML attribute values (via a real HTML parser) plus Markdown inline, reference and autolink targets, decodes them, and adds them to the full-source scan.
+  - *A failed tailoring run keeps the base documents* (new backend test). The dashboard keeps the explicit `loadCandidates()` call in `TargetingModal.onDone`.
+  - *Earlier Codex threads* (all 8, still unresolved on GitHub by design): re-verified in code. Each still has its regression test and passes on the Alembic-built schema.
 - **Low:**
   - Skipped questions replaced earlier skips.
   - Retry after a failed tailoring run reran the full base set.
@@ -46,7 +64,7 @@ Production code: 24 files, +2,445 / −501. Tests and e2e: 32 files, +4,602.
 
 | Gate | Result |
 |---|---|
-| Backend (`app/backend/run-tests.sh`, real Postgres, mocked Claude) | **205 passed** (schema built by the real migrations) |
+| Backend (`app/backend/run-tests.sh`, real Postgres, mocked Claude) | **260 passed**, 0 failed, 0 skipped, 0 xfail (schema built by `alembic upgrade head`; includes `test_migrations.py`) |
 | Baseline before the work | 5 passed, 7 strict xfails describing the bugs; all 7 now pass as regular tests |
 | PostgreSQL concurrency | Parallel first visits = 1 session; 10 concurrent new-session calls = 1 new session; new-session racing first visit; simultaneous sends (one wins, the other 409, nothing lost or duplicated); the same message twice = 1 model call; new interview while a reply is in flight; stale takeover; late reply after generation; other candidates never blocked |
 | Mocked provider | Success, timeout, connection error, 429, 500/529, 401/403/404, refusal, max_tokens, empty text, malformed META; a 3 s slow reply leaves `/api/health` at 0.001 s and another candidate's messages at 0.009 s |
@@ -54,7 +72,7 @@ Production code: 24 files, +2,445 / −501. Tests and e2e: 32 files, +4,602.
 | Authorization matrix | Candidate gets 403 on every `/api/admin/*` and generate/target route; no token gets 401; A cannot see B's chat, session or documents; admin access works |
 | Upload | Valid PDF, DOCX and TXT; 6 MB; mislabelled files; DOCX decompression limits; encrypted, blank and 40-page PDFs; DOCX with an external relationship (no network); prompt-injection TXT stored as data only |
 | Frontend | `npm run build` OK |
-| Playwright mocked (390×844 and 1280×800) | **60/60**: chat failed, in flight, in progress, replaced and recovered; admin generating and failed; documents; Markdown preview with a long name (no horizontal overflow); HTML sandbox (script, onerror and `javascript:` never run, token unread) |
+| Playwright mocked (390×844 and 1280×800) | **78/78** (adds: the full tailoring lifecycle (start, running, polled failure, Try again on the original posting id, done, existing sets kept); a late, older list response never reverts newer state; a failed first refresh still picks the run up; failure shows without a reload; Try again retries the same posting): chat failed, in flight, in progress, replaced and recovered; admin generating and failed; documents; Markdown preview with a long name (no horizontal overflow); HTML sandbox (script, onerror and `javascript:` never run, token unread) |
 | Playwright journey (real backend plus fake provider) | **16/16**: login → skip upload → profile → contact → 12 questions → approve → admin generate → DOCX download (valid, candidate name, Word heading styles) |
 | Documents | Synthetic sets for two candidates (HVAC manager with a 41-character name; marketing graduate) through real pandoc and the template; selectable text, heading styles, no placeholders |
 | `git diff --check` | Clean |
@@ -106,6 +124,8 @@ cd ~/resume-chat/app && docker compose exec -T backend python -m app.diagnostics
 5. Escape doesn't close the preview modal once focus is inside the sandboxed iframe (the Close button works).
 6. Behaviour of the real model under the new prompts (question ids, RESUME markers, `omitted`) is verified only with a scripted fake. One paid synthetic run per track is recommended before release.
 7. Generation runs in-process: a restart mid-run shows `running` for up to 30 minutes, then the admin list marks it failed with Try again.
+8. The stricter contact check may reject real model output it should accept, for example a skills-matrix digit run that looks like a phone number. A rejected document is regenerated once and then fails with Try again; nothing wrong is ever published. One paid synthetic run per track is recommended (see 6).
+9. Contact details spelled out in words ("jane at example dot com", "five one two…") are not detected. Documents published before this check are not re-checked or regenerated automatically.
 
 ## 7. Suggested PR
 
@@ -119,6 +139,6 @@ Hardens the candidate journey end to end.
 - **Chat:** chat turns are serialized and idempotent and survive provider failures (answers are kept, Try again). The model's state updates are validated, never applied blindly.
 - **Interview and facts:** the interview tracks real question ids, accepts skips and omitted contact fields, and the candidate-approved resume becomes the final resume.
 - **Privacy:** model-written HTML now renders in a sandboxed iframe (closes a stored-XSS path to the admin token).
-- **Tests and tooling:** adds a Postgres-backed test suite (205 tests), Playwright mocked and journey runs, synthetic document checks, and read-only diagnostics.
+- **Tests and tooling:** adds a Postgres-backed test suite (260 tests), Playwright mocked and journey runs, synthetic document checks, and read-only diagnostics.
 
 Migrations 0006 and 0007 are additive and run on deploy.

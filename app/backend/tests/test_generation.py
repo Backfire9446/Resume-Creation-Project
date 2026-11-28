@@ -429,6 +429,302 @@ async def test_expired_run_without_retry_still_publishes(client, admin_headers, 
     assert len(await _rows(sid)) == 5
 
 
+def _attempt_dirs(sid, run="base"):
+    root = os.path.join(settings.DELIVERABLES_DIR, str(sid), ".staging", run)
+    return sorted(os.listdir(root)) if os.path.isdir(root) else []
+
+
+async def test_retry_cleanup_never_deletes_a_live_attempts_files(client, admin_headers, fake_claude, monkeypatch):
+    """The retry publishes and cleans up, but only its own attempt: the superseded run's
+    working directory survives until that run ends, then it removes only its own."""
+    import threading
+    from app import deliverables
+    monkeypatch.setattr(deliverables, "STALE_CLAIM_MINUTES", 0)
+    c, sid = await _session(client, "Ona Overlap")
+    release = threading.Event()
+    fake_claude.script(
+        ("wait", release, "# Ona Overlap\n\nZombie."),
+        "# Ona Overlap\n\nRetry.", "# P", "<html><body>m</body></html>", "# S",
+        "# P A", "<html><body>m A</body></html>", "# S A",
+    )
+    assert (await client.post(f"/api/deliverables/generate?session_id={sid}", headers=admin_headers)).status_code == 202
+    assert await asyncio.to_thread(fake_claude.started.wait, 10)
+    a_dirs = _attempt_dirs(sid)
+    assert len(a_dirs) == 1
+    assert (await client.post(f"/api/deliverables/generate?session_id={sid}", headers=admin_headers)).status_code == 202
+    for _ in range(200):
+        if (await _sess(sid)).generation_status == "done":
+            break
+        await asyncio.sleep(0.05)
+    assert (await _sess(sid)).generation_status == "done"
+    assert _attempt_dirs(sid) == a_dirs  # B removed its own attempt only; A's is intact
+    assert os.path.exists(os.path.join(settings.DELIVERABLES_DIR, str(sid), ".staging", "base", a_dirs[0], ".attempt.lock"))
+    release.set()
+    await wait_for_generation_tasks()
+    assert not os.path.exists(os.path.join(settings.DELIVERABLES_DIR, str(sid), ".staging"))
+    assert len(await _rows(sid)) == 5
+
+
+def test_staging_reaps_only_abandoned_attempts(deliverables_dir):
+    """Seeding copies every earlier attempt's cache, then removes attempts nobody holds:
+    unlocked ones, and lock-less ones older than the stale window. Live ones stay."""
+    import fcntl
+    import time
+    from app.deliverables import _release_staging, _staging
+
+    sid = uuid.uuid4()
+    root = os.path.join(deliverables_dir, str(sid), ".staging", "base")
+
+    def attempt(name, cache, lock=True, age=0):
+        d = os.path.join(root, name)
+        os.makedirs(d)
+        open(os.path.join(d, f"{cache}.md.cache"), "w").write(f"digest\n{cache}")
+        if lock:
+            open(os.path.join(d, ".attempt.lock"), "w").close()
+        if age:
+            t = time.time() - age
+            os.utime(d, (t, t))
+        return d
+
+    abandoned = attempt("abandoned", "a")
+    old_lockless = attempt("oldlockless", "b", lock=False, age=3600)
+    new_lockless = attempt("newlockless", "c", lock=False)
+    live = attempt("live", "d")
+    fd = os.open(os.path.join(live, ".attempt.lock"), os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        stage = _staging(sid, "base")
+        assert sorted(p.name for p in stage.glob("*.cache")) == ["a.md.cache", "b.md.cache", "c.md.cache", "d.md.cache"]
+        assert not os.path.exists(abandoned) and not os.path.exists(old_lockless)
+        assert os.path.exists(new_lockless) and os.path.exists(os.path.join(live, "d.md.cache"))
+        _release_staging(stage, remove=True)
+        assert not stage.exists() and os.path.isdir(root)  # parent kept: not empty
+    finally:
+        os.close(fd)
+
+
+async def test_claim_tokens_are_unique_and_increasing(client):
+    """Tokens come from clock_timestamp() and never repeat, even if the stored token is
+    ahead of the clock (a clock step back), so a retake can never match an old claim."""
+    from app.deliverables import claim_generation
+    c, sid = await _session(client, "Tok Clock")
+    async with async_session() as db:
+        t1 = await claim_generation(db, sid)
+        assert t1 is not None
+        assert await claim_generation(db, sid) is None  # fresh claim: not stolen
+        future = datetime.now(timezone.utc) + timedelta(hours=1)
+        await db.execute(update(Session).where(Session.id == sid).values(
+            generation_status="failed", generation_started_at=future))
+        await db.commit()
+        t2 = await claim_generation(db, sid)
+        assert t2 is not None and t2 > future
+    async with async_session() as db:
+        await db.execute(update(Session).where(Session.id == sid).values(generation_status="failed"))
+        await db.commit()
+    async with async_session() as db:  # two claims inside one long transaction differ too
+        await db.execute(select(1))
+        t3 = await claim_generation(db, sid)
+        assert t3 is not None and t3 > t2
+
+
+async def test_stale_targeted_claim_is_recovered_fresh_one_is_not(client, admin_headers, fake_claude):
+    c, sid = await _session(client, "Ted Stale")
+    fake_claude.script(ClaudeUnavailableFactory())
+    r = await client.post("/api/deliverables/target", headers=admin_headers, json={
+        "session_id": str(sid), "company": "Acme", "role": "Lead", "posting_text": "Lead at Acme"})
+    assert r.status_code == 202
+    await wait_for_generation_tasks()
+    pid = (await _sess(sid)).generation_posting_id
+    async with async_session() as db:
+        await db.execute(update(Session).where(Session.id == sid).values(
+            generation_status="running", generation_started_at=datetime.now(timezone.utc) - timedelta(minutes=5)))
+        await db.commit()
+    r = await client.post(f"/api/deliverables/target/{pid}/retry", headers=admin_headers)
+    assert r.status_code == 409
+    async with async_session() as db:
+        await db.execute(update(Session).where(Session.id == sid).values(
+            generation_started_at=datetime.now(timezone.utc) - timedelta(minutes=31)))
+        await db.commit()
+    fake_claude.script("# T resume again")
+    r = await client.post(f"/api/deliverables/target/{pid}/retry", headers=admin_headers)
+    assert r.status_code == 202
+    await wait_for_generation_tasks()
+    s = await _sess(sid)
+    assert s.generation_status == "done" and s.generation_posting_id == pid
+    assert len(await _rows(sid, "targeted")) == 2
+
+
+def ClaudeUnavailableFactory():
+    from app.claude_client import ClaudeUnavailable
+    return ClaudeUnavailable("down")
+
+
+async def test_cached_text_that_fails_the_current_check_is_regenerated(client, admin_headers, fake_claude):
+    """A staged document cached under an older, weaker check is rechecked before reuse."""
+    from pathlib import Path
+    c, sid = await _session(client, "Cal Cache")
+    fake_claude.script("# Cal Cache\n\nGood.", "# Prep", RuntimeError("transient"))
+    await _generate(client, admin_headers, sid)
+    assert (await _sess(sid)).generation_status == "failed"
+    [d] = _attempt_dirs(sid)
+    cache = Path(settings.DELIVERABLES_DIR, str(sid), ".staging", "base", d, "resume.md.cache")
+    head, _, body = cache.read_text().partition("\n")
+    cache.write_text(f"{head}\n{body}\n[x](mailto:old%2540leak.test)\n")  # what the old check missed
+    n = len(fake_claude.calls)
+    fake_claude.script("# Cal Cache\n\nFresh.", "# Prep 2", "<html><body>m</body></html>", "# S")
+    await _generate(client, admin_headers, sid)
+    # the resume was regenerated (prep follows, since its prompt contains the resume)
+    assert len(fake_claude.calls) == n + 4
+    assert fake_claude.calls[n]["messages"][0]["content"].startswith("Generate the final resume")
+    assert (await _sess(sid)).generation_status == "done"
+    resume = next(r for r in await _rows(sid) if r.type == "resume_md")
+    assert "leak" not in open(resume.file_path).read() and "Fresh." in open(resume.file_path).read()
+
+
+async def test_repeated_contact_failures_keep_the_previous_set(client, admin_headers, fake_claude):
+    c, sid = await _session(client, "Pia Prior")
+    _script_base(fake_claude, "Pia Prior")
+    await _generate(client, admin_headers, sid)
+    before = {r.id: r.file_path for r in await _rows(sid)}
+    bad = "# Pia Prior\n\n[Site](https://x.test/?c=pia%40leak.test)"
+    fake_claude.script(bad, bad)
+    await _generate(client, admin_headers, sid)
+    s = await _sess(sid)
+    assert s.generation_status == "failed" and "weren't confirmed" in s.generation_error
+    assert "leak" not in s.generation_error
+    assert {r.id: r.file_path for r in await _rows(sid)} == before
+    assert all(os.path.exists(p) for p in before.values())
+    sdir = os.path.join(settings.DELIVERABLES_DIR, str(sid))
+    assert sorted(os.listdir(sdir)) == sorted([".staging", "discovery.md"] + [os.path.basename(p) for p in before.values()])
+
+
+async def test_docx_hyperlink_destination_is_checked_before_publishing(
+    client, admin_headers, fake_claude, monkeypatch
+):
+    """Final check reads the Word file itself: a hyperlink target with an unconfirmed
+    detail (here injected by the converter) fails the run and keeps the earlier set."""
+    from app import deliverables
+    c, sid = await _session(client, "Dee Docx")
+    _script_base(fake_claude, "Dee Docx")
+    await _generate(client, admin_headers, sid)
+    before = {r.id for r in await _rows(sid)}
+    real = deliverables._pandoc_convert
+
+    def convert(md, docx, template):
+        tmp = str(md) + ".x.md"
+        with open(md) as f, open(tmp, "w") as g:
+            g.write(f.read() + "\n[Website](mailto:dee%40hidden.test)\n")
+        real(tmp, docx, template)
+
+    monkeypatch.setattr(deliverables, "_pandoc_convert", convert)
+    _script_base(fake_claude, "Dee Docx")
+    await _generate(client, admin_headers, sid)
+    s = await _sess(sid)
+    assert s.generation_status == "failed" and "hidden" not in s.generation_error
+    assert {r.id for r in await _rows(sid)} == before
+
+
+async def test_gap_comment_with_contact_never_reaches_the_preview(client, admin_headers, fake_claude):
+    c, sid = await _session(client, "Gia Gap")
+    bad = "# Gia Gap\n\nSummary.\n<!-- GAP: call me at 512-555-0199 -->"
+    fake_claude.script(bad, bad)
+    r = await client.post("/api/deliverables/target", headers=admin_headers, json={
+        "session_id": str(sid), "company": "Acme", "role": "Lead", "posting_text": "Lead",
+        "include_cover_letter": True})
+    assert r.status_code == 202
+    await wait_for_generation_tasks()
+    assert (await _sess(sid)).generation_status == "failed"
+    assert await _rows(sid) == []
+    fake_claude.script("# Gia Gap\n\nSummary.\n<!-- GAP: Kubernetes -->", "# Cover")
+    pid = (await _sess(sid)).generation_posting_id
+    assert (await client.post(f"/api/deliverables/target/{pid}/retry", headers=admin_headers)).status_code == 202
+    await wait_for_generation_tasks()
+    cover = next(r for r in await _rows(sid) if r.type == "cover_letter_md")
+    text = open(cover.file_path).read()
+    assert "Kubernetes" in text and "512" not in text
+
+
+async def test_candidate_deleted_mid_generation_leaves_no_files(client, admin_headers, fake_claude):
+    import threading
+    c, sid = await _session(client, "Del Midrun")
+    release = threading.Event()
+    fake_claude.script(("wait", release, "# Del Midrun\n\nS."), *BASE_REPLIES[1:])
+    assert (await client.post(f"/api/deliverables/generate?session_id={sid}", headers=admin_headers)).status_code == 202
+    assert await asyncio.to_thread(fake_claude.started.wait, 10)
+    r = await client.delete(f"/api/admin/candidates/{c['id']}", headers=admin_headers)
+    assert r.status_code == 200
+    release.set()
+    await wait_for_generation_tasks()
+    assert not os.path.exists(os.path.join(settings.DELIVERABLES_DIR, str(sid)))
+    assert await _rows(sid) == []
+
+
+async def test_expired_run_cannot_record_failure_after_retry_owns_it(
+    client, admin_headers, fake_claude, monkeypatch
+):
+    """Run A expires and B retakes the claim. A then fails while B is still working:
+    A's fenced failure update must not mark B's run failed."""
+    import threading
+    from app import deliverables
+    monkeypatch.setattr(deliverables, "STALE_CLAIM_MINUTES", 0)
+    c, sid = await _session(client, "Fen Fence")
+    release_a, release_b = threading.Event(), threading.Event()
+    fake_claude.script(
+        ("wait", release_a, RuntimeError("A failed late")),
+        ("wait", release_b, "# Fen Fence\n\nB resume."), *BASE_REPLIES[1:],
+    )
+    assert (await client.post(f"/api/deliverables/generate?session_id={sid}", headers=admin_headers)).status_code == 202
+    assert await asyncio.to_thread(fake_claude.started.wait, 10)
+    fake_claude.started.clear()
+    assert (await client.post(f"/api/deliverables/generate?session_id={sid}", headers=admin_headers)).status_code == 202
+    assert await asyncio.to_thread(fake_claude.started.wait, 10)  # B is in its first call
+    b_claim = (await _sess(sid)).generation_started_at
+    release_a.set()
+    for _ in range(200):  # until A's task has finished
+        if len(deliverables._tasks) == 1:
+            break
+        await asyncio.sleep(0.05)
+    assert len(deliverables._tasks) == 1
+    s = await _sess(sid)
+    assert s.generation_status == "running" and s.generation_error is None
+    assert s.generation_started_at == b_claim
+    release_b.set()
+    await wait_for_generation_tasks()
+    s = await _sess(sid)
+    assert s.generation_status == "done" and s.generation_error is None
+    assert len(await _rows(sid)) == 5
+
+
+async def test_stale_message_does_not_claim_a_restart(client, admin_headers):
+    c, sid = await _session(client, "Sam Stale")
+    async with async_session() as db:
+        await db.execute(update(Session).where(Session.id == sid).values(
+            generation_status="running",
+            generation_started_at=datetime.now(timezone.utc) - timedelta(minutes=31)))
+        await db.commit()
+    lst = (await client.get("/api/admin/candidates", headers=admin_headers)).json()
+    err = next(x for x in lst if x["id"] == str(c["id"]))["generation_error"]
+    assert "30 minutes" in err and "may have" in err and "restarted" not in err
+
+
+async def test_targeted_failure_keeps_existing_base_documents(client, admin_headers, fake_claude):
+    from app.claude_client import ClaudeUnavailable
+    c, sid = await _session(client, "Kai Keep")
+    _script_base(fake_claude, "Kai Keep")
+    await _generate(client, admin_headers, sid)
+    base = {r.id: r.file_path for r in await _rows(sid, "base")}
+    assert len(base) == 5
+    fake_claude.script(ClaudeUnavailable("down"))
+    r = await client.post("/api/deliverables/target", headers=admin_headers, json={
+        "session_id": str(sid), "company": "Acme", "role": "Lead", "posting_text": "Lead at Acme"})
+    assert r.status_code == 202
+    await wait_for_generation_tasks()
+    s = await _sess(sid)
+    assert s.generation_status == "failed" and s.status == "deliverables_generated"
+    assert {r.id: r.file_path for r in await _rows(sid)} == base
+    assert all(os.path.exists(p) for p in base.values())
+
+
 async def test_failed_status_visible_in_admin_list(client, admin_headers, fake_claude):
     c, sid = await _session(client, "Xan Software")
     fake_claude.script("")
@@ -540,14 +836,14 @@ async def test_commit_for_deleted_session_fails_quietly_without_recreating_direc
     items = [dict(type="resume_md", ext=".md", staged=staged, filename="x.md")]
     with pytest.raises(DocumentError):
         await _commit_set(ghost, items, kind="base", posting_id=None,
-                          replace_base=True, mark_generated=True)
+                          replace_base=True, mark_generated=True, claim=datetime.now(timezone.utc))
     assert not os.path.exists(session_dir(ghost))
 
     async def work():  # a run that recreated the directory, then the session is found gone
         os.makedirs(session_dir(ghost), exist_ok=True)
         raise DocumentError("boom")
 
-    await _guarded(ghost, work())  # no exception
+    await _guarded(ghost, work(), datetime.now(timezone.utc))  # no exception
     assert not os.path.exists(session_dir(ghost))
 
 

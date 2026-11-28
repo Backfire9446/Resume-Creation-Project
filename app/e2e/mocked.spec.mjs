@@ -327,6 +327,141 @@ async function adminTargetStartRefreshes(browser, vp) {
   await ctx.close();
 }
 
+async function adminStaleResponseIgnored(browser, vp) {
+  // Generate starts; the refresh right after it is slow and returns a pre-start snapshot.
+  // A newer poll (sent while it's held) shows the run; the late stale reply must not revert it.
+  let n = 0;
+  let releaseStale;
+  const staleHeld = new Promise((r) => { releaseStale = r; });
+  let staleDelivered = false;
+  const rosa = (status) => ({ ...adminCandidates()[2], generation_status: status,
+    ...(status === "done" ? { session_status: "deliverables_generated", session_phase: 7, completed_sets: 1 } : {}) });
+  const hector = adminCandidates()[3];
+  const { ctx, page } = await open(browser, vp, ADMIN, "/admin", {
+    "POST /deliverables/generate": (_r, route) => json(route, 202, { generation_status: "running" }),
+    "GET /admin/candidates": async (_r, route) => {
+      n += 1;
+      const me = n;
+      if (me === 1) return json(route, 200, [rosa("idle"), hector]);
+      if (me === 2) {
+        await staleHeld;
+        await json(route, 200, [rosa("idle"), hector]);
+        staleDelivered = true;
+        return;
+      }
+      if (me === 3) {
+        const r = json(route, 200, [rosa("running"), hector]);
+        setTimeout(() => releaseStale(), 300);
+        return r;
+      }
+      return json(route, 200, [rosa("done"), hector]);
+    },
+  });
+  await page.locator("button:visible", { hasText: "Generate documents" }).click({ timeout: 8000 });
+  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 12000 });
+  for (let i = 0; i < 40 && !staleDelivered; i++) await page.waitForTimeout(100);
+  await page.waitForTimeout(300);
+  check(`[${vp.name}] a late, older list response does not revert a newer running state`,
+    staleDelivered && (await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).count()) === 1);
+  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ state: "detached", timeout: 12000 });
+  check(`[${vp.name}] the finished run then updates to done without a reload`,
+    (await page.locator("button:visible", { hasText: "Generate documents" }).count()) === 0);
+  await ctx.close();
+}
+
+async function adminTransientRefreshRecovers(browser, vp) {
+  // Tailoring starts; the first refresh fails (network). Polling must still pick the run up,
+  // show its failure, and Try again must retry that posting.
+  let n = 0;
+  let phase = "idle";
+  const PID = uuid(77);
+  const hector = (over) => ({ ...adminCandidates()[3], ...over });
+  const { ctx, page, calls } = await open(browser, vp, ADMIN, "/admin", {
+    "POST /deliverables/target": (_r, route) => { phase = "started"; return json(route, 202, { generation_status: "running" }); },
+    [`POST /deliverables/target/${PID}/retry`]: (_r, route) => { phase = "retried"; return json(route, 202, { generation_status: "running" }); },
+    "GET /admin/candidates": (_r, route) => {
+      n += 1;
+      if (phase === "idle") return json(route, 200, [hector({})]);
+      if (phase === "started") {
+        phase = "failed-next";
+        return route.abort("failed");
+      }
+      if (phase === "failed-next") {
+        phase = "failed";
+        return json(route, 200, [hector({ generation_status: "running", generation_kind: "targeted", generation_posting_id: PID })]);
+      }
+      if (phase === "failed") {
+        return json(route, 200, [hector({ generation_status: "failed", generation_kind: "targeted", generation_posting_id: PID,
+          generation_error: "The AI service was unavailable. Try again in a few minutes." })]);
+      }
+      return json(route, 200, [hector({ generation_status: "running", generation_kind: "targeted", generation_posting_id: PID })]);
+    },
+  });
+  await page.locator("button:visible", { hasText: "Tailor to a job" }).first().click({ timeout: 8000 });
+  await page.getByPlaceholder("Acme Corp").fill("Gulf Air Systems");
+  await page.getByPlaceholder("NetSuite Administrator").fill("Service Manager");
+  await page.getByPlaceholder("Paste the full job posting here").fill("Service Manager at Gulf Air Systems.");
+  await page.getByRole("button", { name: "Generate tailored resume" }).click();
+  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 12000 });
+  check(`[${vp.name}] a failed refresh right after starting still picks the run up`, true);
+  await page.locator("p[role=alert]:visible", { hasText: "The AI service was unavailable" }).waitFor({ timeout: 12000 });
+  check(`[${vp.name}] a failed tailoring run shows its error without a reload`, true);
+  await page.locator("button:visible", { hasText: "Try again" }).click();
+  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 8000 });
+  check(`[${vp.name}] Try again retries the same posting (its saved options), not base generation`,
+    calls.some((c) => c.key === `POST /deliverables/target/${PID}/retry`) &&
+    !calls.some((c) => c.key === "POST /deliverables/generate"));
+  await ctx.close();
+}
+
+async function adminTargetLifecycle(browser, vp) {
+  // Tailor start -> refresh shows running -> polling shows the failure -> Try again retries the
+  // original posting -> polling shows done. The candidate's existing sets stay listed throughout.
+  let phase = "idle";
+  let pollsWhileRunning = 0;
+  const PID = uuid(88);
+  const hector = (over) => ({ ...adminCandidates()[3], ...over });  // completed_sets: 2
+  const running = { generation_status: "running", generation_kind: "targeted", generation_posting_id: PID };
+  const { ctx, page, calls } = await open(browser, vp, ADMIN, "/admin", {
+    "POST /deliverables/target": (_r, route) => { phase = "running"; return json(route, 202, { generation_status: "running" }); },
+    [`POST /deliverables/target/${PID}/retry`]: (_r, route) => { phase = "retry-running"; return json(route, 202, { generation_status: "running" }); },
+    "GET /admin/candidates": (_r, route) => {
+      if (phase === "idle") return json(route, 200, [hector({})]);
+      if (phase === "running") {
+        pollsWhileRunning += 1;
+        if (pollsWhileRunning >= 2) phase = "failed";
+        return json(route, 200, [hector(running)]);
+      }
+      if (phase === "failed") return json(route, 200, [hector({ ...running, generation_status: "failed",
+        generation_error: "The tailored resume came back empty. Try again." })]);
+      if (phase === "retry-running") { phase = "done"; return json(route, 200, [hector(running)]); }
+      return json(route, 200, [hector({ generation_status: "done", generation_kind: "targeted", generation_posting_id: PID, completed_sets: 3 })]);
+    },
+  });
+  await page.locator("text=2 resume sets >> visible=true").first().waitFor({ timeout: 8000 });
+  await page.locator("button:visible", { hasText: "Tailor to a job" }).first().click();
+  await page.getByPlaceholder("Acme Corp").fill("Gulf Air Systems");
+  await page.getByPlaceholder("NetSuite Administrator").fill("Service Manager");
+  await page.getByPlaceholder("Paste the full job posting here").fill("Service Manager at Gulf Air Systems.");
+  await page.getByRole("button", { name: "Generate tailored resume" }).click();
+  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 8000 });
+  check(`[${vp.name}] tailoring start refreshes the list to running and hides Tailor while it runs`,
+    (await page.locator("button:visible", { hasText: "Tailor to a job" }).count()) === 0);
+  await page.locator("p[role=alert]:visible", { hasText: "came back empty" }).waitFor({ timeout: 15000 });
+  check(`[${vp.name}] polling shows the tailoring failure without a reload, existing sets still listed`,
+    pollsWhileRunning >= 2 && (await page.locator("text=2 resume sets >> visible=true").count()) >= 1);
+  await page.locator("button:visible", { hasText: "Try again" }).click();
+  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 8000 });
+  check(`[${vp.name}] Try again retries the original posting id`,
+    calls.filter((c) => c.key === `POST /deliverables/target/${PID}/retry`).length === 1 &&
+    calls.filter((c) => c.key === "POST /deliverables/target").length === 1 &&
+    !calls.some((c) => c.key === "POST /deliverables/generate"));
+  await page.locator("text=3 resume sets >> visible=true").first().waitFor({ timeout: 15000 });
+  check(`[${vp.name}] the retried run finishes and the dashboard shows the new set`,
+    (await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).count()) === 0);
+  await ctx.close();
+}
+
 const DELIVERABLES = [
   ["resume_md", "Maximiliano_Alejandro_Fernandez-Oyelaran_Resume_FINAL.md"],
   ["resume_docx", "Maximiliano_Alejandro_Fernandez-Oyelaran_Resume_FINAL.docx"],
@@ -426,7 +561,7 @@ const main = async () => {
   const browser = await chromium.launch();
   try {
     for (const vp of VIEWPORTS) {
-      for (const fn of (process.env.ONLY ? [eval(process.env.ONLY)] : [loginFlow, chatRetry, chatInProgress, chatCommitBetweenReads, chatNewMessage409, chatReplaced, adminStates, adminTargetStartRefreshes, documents])) {
+      for (const fn of (process.env.ONLY ? [eval(process.env.ONLY)] : [loginFlow, chatRetry, chatInProgress, chatCommitBetweenReads, chatNewMessage409, chatReplaced, adminStates, adminTargetStartRefreshes, adminStaleResponseIgnored, adminTransientRefreshRecovers, adminTargetLifecycle, documents])) {
         try {
           await fn(browser, vp);
         } catch (e) {
