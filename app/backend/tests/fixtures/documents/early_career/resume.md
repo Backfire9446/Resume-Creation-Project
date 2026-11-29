@@ -21,9 +21,13 @@ Capstone: Designed email and social campaign for a local nonprofit with a **$5K*
 - Audited **90 days** of Instagram posts for a neighborhood bakery and ranked content types by engagement
 - Built a **4-week** posting calendar in Notion; the bakery's saves per post rose from **11 to 19**
 
+- Classified audit findings in a spreadsheet by audience, format, and publication time; handed over a dashboard and a checklist the owner could update without design software.
+
 ### Email Welcome Series
 
 - Wrote and scheduled a **5-email** welcome series in Mailchimp for the nonprofit capstone, reaching **1,200** subscribers
+
+- Compared the first two sends with the prior single announcement. Documented subject line choices, campaign tags, and lessons for the nonprofit team to reuse during the next registration drive.
 
 ## Experience
 
@@ -34,11 +38,15 @@ Summer 2025
 - Drafted **12** social posts per week across 3 channels and tracked reach in a shared spreadsheet
 - Compiled a monthly report of **6** metrics for the program director
 
+- Standardized reporting labels with the events coordinator so the next intern could compare reach, shares, and event clicks without recoding historical entries in the spreadsheet.
+
 ### Barista and Shift Lead, Corner Roast Cafe, Houston, TX
 
 2023 to 2026
 
 - Served **200+** customers per shift and trained **5** new hires on the register and menu
+
+- Rebuilt the opening inventory checklist in Excel and coached colleagues on recording substitutions consistently so the next shift could reconcile supplies before the morning rush.
 
 ## Certifications and Technical Skills
 

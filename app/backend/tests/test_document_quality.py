@@ -140,3 +140,56 @@ def test_long_name_is_not_truncated_in_docx(tmp_path):
     d = Document(_convert(tmp_path, "experienced", "resume"))
     head = d.paragraphs[0].text
     assert "FERNÁNDEZ-OYELARAN" in head and "MAXIMILIANO ALEJANDRO" in head
+
+
+@pytest.mark.parametrize("kind", ["resume", "targeted_resume", "resume_stress"])
+def test_early_career_resume_renders_one_complete_page(tmp_path, kind):
+    """Count PDF pages from a layout engine, not DOCX metadata or a word proxy."""
+    import subprocess
+    from zipfile import ZipFile
+
+    from pypdf import PdfReader
+
+    source = FIX / "early_career" / f"{kind}.md"
+    before = tmp_path / "standard.docx"
+    after = tmp_path / "compact.docx"
+    _pandoc_convert(source, before, TEMPLATE)
+    _pandoc_convert(source, after, TEMPLATE, compact_resume=True)
+
+    # Export changes styles only. This includes approved wording and every inline
+    # run, list, and hyperlink, not just samples of visible text.
+    with ZipFile(before) as standard, ZipFile(after) as compact:
+        assert set(standard.namelist()) == set(compact.namelist())
+        assert "word/styles.xml" in compact.namelist()
+        assert standard.read("word/styles.xml") != compact.read("word/styles.xml")
+        for part in standard.namelist():
+            if part not in {"word/styles.xml", "docProps/core.xml"}:
+                assert standard.read(part) == compact.read(part), part
+    paragraphs = [p.text for p in Document(after).paragraphs if p.text.strip()]
+    words = sum(len(p.split()) for p in paragraphs)
+    if kind == "resume_stress":
+        assert words == 550
+    else:
+        assert 350 <= words <= 450
+
+    subprocess.run(
+        ["soffice", f"-env:UserInstallation={(tmp_path / 'lo-profile').as_uri()}",
+         "--headless", "--convert-to", "pdf:writer_pdf_Export", "--outdir", str(tmp_path), str(after)],
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+    pdf = PdfReader(tmp_path / "compact.pdf")
+    assert len(pdf.pages) == 1
+    rendered = _plain(pdf.pages[0].extract_text())
+    assert "TESSA OKONKWO-BELL" in rendered
+    assert "organized 6 speaker events in 2025 to 2026" in rendered
+
+
+def test_early_career_writing_target_does_not_apply_to_experienced():
+    from app.prompts import _resume_rules
+
+    files = {"system_resume_rules_early_career": "early", "system_resume_rules": "experienced"}
+    rules = _resume_rules(files, "early_career")
+    assert "350–450 words" in rules and "600 words as the maximum" in rules
+    assert "even if it needs a second page" in rules
+    assert _resume_rules(files, "experienced") == "experienced"
+    assert _resume_rules(files, None) == "experienced"

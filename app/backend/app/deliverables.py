@@ -20,7 +20,12 @@ import subprocess
 import urllib.parse
 import uuid
 from pathlib import Path
+from zipfile import ZipFile
 
+from docx import Document
+from docx.oxml.ns import qn
+from docx.shared import Pt
+from lxml import etree
 from sqlalchemy import delete, select, text, update
 
 from app.claude_client import (
@@ -38,7 +43,7 @@ from app.database import async_session
 from app.discovery_writer import write_discovery_md_if_session_exists
 from app.interview import QUESTION_LABELS, progress
 from app.models import BASE_TYPES, Deliverable, Message, Posting, Session
-from app.prompts import _load_system_files, wrap_candidate_document
+from app.prompts import _load_system_files, _resume_rules, wrap_candidate_document
 from app.storage import (
     download_name,
     resolve_inside,
@@ -252,7 +257,51 @@ async def _stage_text(
     return content
 
 
-def _pandoc_convert(md_path, docx_path, template_path) -> None:
+def _compact_early_career_resume(docx_path: Path) -> None:
+    """Change paragraph styles only. Never rewrite approved Markdown or DOCX runs."""
+    doc = Document(docx_path)
+    # Keep Word/Pandoc heading semantics, emphasis, links, and list numbering intact.
+    # The standard template is already US Letter with half-inch margins.
+    styles = {
+        "Normal": (10.5, 0, 0),
+        "Body Text": (10.5, 0, 1),
+        "First Paragraph": (10.5, 0, 1),
+        "Compact": (10.5, 0, 0),
+        "Heading 1": (17, 0, 3),
+        "Heading 2": (12, 4, 1),
+        "Heading 3": (11, 2, 0),
+        "Heading 4": (10.5, 3, 1),
+    }
+    for name, (size, before, after) in styles.items():
+        style = doc.styles[name]
+        # Arial has a metric-compatible fallback (Arimo/Liberation Sans) in
+        # headless rendering. Clear the template theme for Latin text only.
+        style.font.name = "Arial"
+        style.font.size = Pt(size)
+        fonts = style.element.rPr.rFonts
+        for theme_attribute in ("asciiTheme", "hAnsiTheme"):
+            fonts.attrib.pop(qn(f"w:{theme_attribute}"), None)
+        fmt = style.paragraph_format
+        fmt.space_before = Pt(before)
+        fmt.space_after = Pt(after)
+        fmt.line_spacing = 1 if name.startswith("Heading") else 0.93
+    # Replace only the style part instead of saving through a document editor.
+    # Pandoc's content, numbering, relationships, and other parts stay byte-for-byte intact.
+    styles_xml = etree.tostring(
+        doc.styles.element, encoding="UTF-8", xml_declaration=True, standalone=True
+    )
+    styled = docx_path.with_suffix(".layout.docx")
+    try:
+        with ZipFile(docx_path) as original, ZipFile(styled, "w") as result:
+            for entry in original.infolist():
+                part = styles_xml if entry.filename == "word/styles.xml" else original.read(entry)
+                result.writestr(entry, part)
+        styled.replace(docx_path)
+    finally:
+        styled.unlink(missing_ok=True)
+
+
+def _pandoc_convert(md_path, docx_path, template_path, *, compact_resume: bool = False) -> None:
     try:
         subprocess.run(
             ["pandoc", str(md_path), "-o", str(docx_path), f"--reference-doc={template_path}"],
@@ -268,11 +317,15 @@ def _pandoc_convert(md_path, docx_path, template_path) -> None:
         raise DocumentError("Word conversion failed. Try again, or check the resume text.") from e
 
 
-async def _to_docx(md_path: Path, docx_path: Path) -> None:
+    if compact_resume:
+        _compact_early_career_resume(Path(docx_path))
+
+
+async def _to_docx(md_path: Path, docx_path: Path, *, compact_resume: bool = False) -> None:
     template = Path(settings.TEMPLATES_DIR) / "resume_template.docx"
     if not template.is_file():
         raise DocumentError("Word conversion failed: the document template is missing on the server.")
-    await asyncio.to_thread(_pandoc_convert, md_path, docx_path, template)
+    await asyncio.to_thread(_pandoc_convert, md_path, docx_path, template, compact_resume=compact_resume)
 
 
 def _require_files(items) -> None:
@@ -414,10 +467,7 @@ async def _generate_base(session_id: uuid.UUID, claim=None) -> None:
     check = _document_check(session)
     approved = (session.approved_resume or "").strip()
 
-    if session.experience_level == "early_career":
-        rules = files.get("system_resume_rules_early_career", "")
-    else:
-        rules = files.get("system_resume_rules", "")
+    rules = _resume_rules(files, session.experience_level)
     output_formats = files.get("system_output_formats", "")
     name = _candidate_name(session)
 
@@ -443,7 +493,10 @@ async def _generate_base(session_id: uuid.UUID, claim=None) -> None:
         )
         prep_user = f"Generate interview prep based on these facts:\n\n{snapshot}\n\nResume:\n{resume_md}"
         score_user = f"Evaluate this resume and generate a score card:\n{resume_md}"
-    await _to_docx(stage / "resume.md", stage / "resume.docx")
+    await _to_docx(
+        stage / "resume.md", stage / "resume.docx",
+        compact_resume=session.experience_level == "early_career",
+    )
 
     await _stage_text(
         stage, "prep", ".md", "interview prep guide",
@@ -706,9 +759,7 @@ async def _generate_targeted(
     await write_discovery_md_if_session_exists(session)
     snapshot = _snapshot_for(session, await _user_messages(session_id))
     check = _document_check(session)
-    rules = files.get(
-        "system_resume_rules_early_career" if session.experience_level == "early_career" else "system_resume_rules", ""
-    )
+    rules = _resume_rules(files, session.experience_level)
     output_formats = files.get("system_output_formats", "")
     name = _candidate_name(session)
     company, role, posting_text = posting.company, posting.role, posting.posting_text
@@ -738,7 +789,10 @@ async def _generate_targeted(
     # GAP comments are for us, not the candidate: drop them from the resume, keep the list.
     gaps = _gaps(raw_resume)
     (stage / "resume.md").write_text(strip_comments(raw_resume).strip() + "\n", encoding="utf-8")
-    await _to_docx(stage / "resume.md", stage / "resume.docx")
+    await _to_docx(
+        stage / "resume.md", stage / "resume.docx",
+        compact_resume=session.experience_level == "early_career",
+    )
 
     items = [
         dict(type="resume_targeted_md", ext=".md", staged=stage / "resume.md",

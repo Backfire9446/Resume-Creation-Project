@@ -7,6 +7,22 @@ from app.interview import progress
 from app.models import Session
 
 
+def _resume_rules(files: dict[str, str], experience_level: str | None) -> str:
+    if experience_level != "early_career":
+        return files.get("system_resume_rules", "")
+    shared = files.get("system_resume_rules_early_career", "")
+    # The app exports candidate-approved text unchanged. Its drafting guidance
+    # supersedes the legacy CLI's unconditional one-page language.
+    return shared + (
+        "\n\n## Resume Chat early-career writing and export\n"
+        "When drafting or revising, aim for one page and **350–450 words**. "
+        "Use **600 words as the maximum** for newly written resumes; do not pad to meet a target. "
+        "This is guidance for new writing, not permission to cut or rewrite candidate-approved text. "
+        "Preserve that text in the base export even if it needs a second page. "
+        "For a targeted variant, keep all non-Summary text intact and keep the rewritten Summary concise."
+    )
+
+
 def _format_discovery_for_prompt(discovery_data: dict) -> str:
     """Format discovery_data as readable markdown for Claude context."""
     if not discovery_data:
@@ -305,10 +321,7 @@ def build_system_prompt(session: Session) -> str:
             "When the candidate says the latest resume is final, reply with a short closing message and "
             "set `status` to `interview_complete`; do not set it before they approve.\n"
         )
-        if session.experience_level == "early_career":
-            rules = files.get("system_resume_rules_early_career", "")
-        else:
-            rules = files.get("system_resume_rules", "")
+        rules = _resume_rules(files, session.experience_level)
         if rules:
             parts.append(rules)
         output_formats = files.get("system_output_formats", "")
