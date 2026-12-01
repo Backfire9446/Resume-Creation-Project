@@ -10,6 +10,8 @@ const FIXTURE_MD = fs.readFileSync(
   path.resolve(here, "../backend/tests/fixtures/documents/experienced/resume.md"), "utf8");
 const LONG_NAME = "Maximiliano Alejandro Fernández-Oyelaran";
 const NOW = new Date().toISOString();
+// Running note: base sets say "Generating documents…", tailoring says "Tailoring the resume…".
+const RUNNING = /Generating documents…|Tailoring the resume…/;
 const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
 const CANDIDATE = { id: uuid(1), name: LONG_NAME, username: "max_long", role: "candidate", created_at: NOW };
@@ -236,6 +238,47 @@ async function chatNewMessage409(browser, vp) {
   await ctx.close();
 }
 
+async function chatPollSeesReplacement(browser, vp) {
+  // A 409 starts polling; meanwhile another tab starts a new interview. The page must not
+  // adopt it: the unsent answer may only ever go to the interview it was typed in.
+  let gets = 0;
+  const OTHER = uuid(11);
+  const { ctx, page, calls } = await open(browser, vp, CANDIDATE, "/chat", chatHandlers({
+    "POST /chat/send": (_r, route) => json(route, 409, { code: "turn_in_progress", detail: "busy", message: "busy" }),
+    "GET /chat/session": (_r, route) => {
+      gets += 1;
+      return json(route, 200, gets === 1 ? SESSION : { ...SESSION, id: OTHER, turn_state: "idle" });
+    },
+  }));
+  const text = "Answer typed in the original interview.";
+  await page.getByPlaceholder("Type your answer").fill(text);
+  await page.keyboard.press("Enter");
+  await page.getByText("This interview was replaced in another tab.").waitFor({ timeout: 12000 });
+  check(`[${vp.name}] polling into a replaced interview shows the replaced notice`, true);
+  check(`[${vp.name}] the unsent answer stays local, with no Try again into the new interview`,
+    (await page.getByText(text).count()) === 1 && (await page.getByRole("button", { name: "Try again" }).count()) === 0);
+  check(`[${vp.name}] nothing was ever sent to the replacement interview`,
+    calls.filter((c) => c.key === "POST /chat/send" && c.body?.session_id === OTHER).length === 0
+    && calls.filter((c) => c.key === "GET /chat/messages").length === 1);
+  await ctx.close();
+}
+
+async function chatStatusRefreshFails(browser, vp) {
+  // The answer was saved and replied to; only the follow-up status read fails.
+  const reply = msg(8, "assistant", "Noted. How many technicians reported to you?");
+  const { ctx, page } = await open(browser, vp, CANDIDATE, "/chat", chatHandlers({
+    "POST /chat/send": (_r, route) => json(route, 200, reply),
+    "GET /chat/status": (_r, route) => json(route, 500, { detail: "boom" }),
+  }));
+  await page.getByPlaceholder("Type your answer").fill("Twelve, across two shifts.");
+  await page.keyboard.press("Enter");
+  await page.getByText("How many technicians reported to you").waitFor({ timeout: 8000 });
+  await page.waitForTimeout(500);
+  check(`[${vp.name}] a failed status refresh does not mark a delivered answer as not sent`,
+    (await page.getByText("Not sent.").count()) === 0);
+  await ctx.close();
+}
+
 async function chatReplaced(browser, vp) {
   const { ctx, page } = await open(browser, vp, CANDIDATE, "/chat", chatHandlers({
     "POST /chat/send": (_r, route) => json(route, 409, { code: "session_replaced", detail: "replaced", message: "replaced" }),
@@ -277,7 +320,7 @@ async function adminStates(browser, vp) {
       return json(route, 200, list);
     },
   });
-  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 8000 });
+  await page.locator("p[role=status]:visible", { hasText: RUNNING }).waitFor({ timeout: 8000 });
   check(`[${vp.name}] admin shows the generating state`, true);
   check(`[${vp.name}] admin shows the failed state with its message and Try again`,
     (await page.locator("p[role=alert]:visible", { hasText: "The AI service was unavailable" }).count()) === 1 &&
@@ -294,7 +337,7 @@ async function adminStates(browser, vp) {
   check(`[${vp.name}] admin dashboard has no horizontal overflow (long name)`, h.ok, JSON.stringify(h));
   await shot(page, vp, "admin-generating");
   // the dashboard polls every 5 s while something runs; the second load flips it to done
-  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ state: "detached", timeout: 15000 });
+  await page.locator("p[role=status]:visible", { hasText: RUNNING }).waitFor({ state: "detached", timeout: 15000 });
   check(`[${vp.name}] admin poll moves a run from generating to done`, true);
   await shot(page, vp, "admin-done");
   await ctx.close();
@@ -322,7 +365,7 @@ async function adminTargetStartRefreshes(browser, vp) {
   await page.getByPlaceholder("NetSuite Administrator").fill("Service Manager");
   await page.getByPlaceholder("Paste the full job posting here").fill("Service Manager at Gulf Air Systems. Lead HVAC technicians.");
   await page.getByRole("button", { name: "Generate tailored resume" }).click();
-  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 8000 });
+  await page.locator("p[role=status]:visible", { hasText: RUNNING }).waitFor({ timeout: 8000 });
   check(`[${vp.name}] starting a tailored resume reloads the list and shows it generating`, targeted && loads > before);
   await ctx.close();
 }
@@ -358,12 +401,12 @@ async function adminStaleResponseIgnored(browser, vp) {
     },
   });
   await page.locator("button:visible", { hasText: "Generate documents" }).click({ timeout: 8000 });
-  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 12000 });
+  await page.locator("p[role=status]:visible", { hasText: RUNNING }).waitFor({ timeout: 12000 });
   for (let i = 0; i < 40 && !staleDelivered; i++) await page.waitForTimeout(100);
   await page.waitForTimeout(300);
   check(`[${vp.name}] a late, older list response does not revert a newer running state`,
-    staleDelivered && (await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).count()) === 1);
-  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ state: "detached", timeout: 12000 });
+    staleDelivered && (await page.locator("p[role=status]:visible", { hasText: RUNNING }).count()) === 1);
+  await page.locator("p[role=status]:visible", { hasText: RUNNING }).waitFor({ state: "detached", timeout: 12000 });
   check(`[${vp.name}] the finished run then updates to done without a reload`,
     (await page.locator("button:visible", { hasText: "Generate documents" }).count()) === 0);
   await ctx.close();
@@ -402,12 +445,12 @@ async function adminTransientRefreshRecovers(browser, vp) {
   await page.getByPlaceholder("NetSuite Administrator").fill("Service Manager");
   await page.getByPlaceholder("Paste the full job posting here").fill("Service Manager at Gulf Air Systems.");
   await page.getByRole("button", { name: "Generate tailored resume" }).click();
-  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 12000 });
+  await page.locator("p[role=status]:visible", { hasText: RUNNING }).waitFor({ timeout: 12000 });
   check(`[${vp.name}] a failed refresh right after starting still picks the run up`, true);
   await page.locator("p[role=alert]:visible", { hasText: "The AI service was unavailable" }).waitFor({ timeout: 12000 });
   check(`[${vp.name}] a failed tailoring run shows its error without a reload`, true);
   await page.locator("button:visible", { hasText: "Try again" }).click();
-  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 8000 });
+  await page.locator("p[role=status]:visible", { hasText: RUNNING }).waitFor({ timeout: 8000 });
   check(`[${vp.name}] Try again retries the same posting (its saved options), not base generation`,
     calls.some((c) => c.key === `POST /deliverables/target/${PID}/retry`) &&
     !calls.some((c) => c.key === "POST /deliverables/generate"));
@@ -444,21 +487,23 @@ async function adminTargetLifecycle(browser, vp) {
   await page.getByPlaceholder("NetSuite Administrator").fill("Service Manager");
   await page.getByPlaceholder("Paste the full job posting here").fill("Service Manager at Gulf Air Systems.");
   await page.getByRole("button", { name: "Generate tailored resume" }).click();
-  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 8000 });
+  await page.locator("p[role=status]:visible", { hasText: RUNNING }).waitFor({ timeout: 8000 });
   check(`[${vp.name}] tailoring start refreshes the list to running and hides Tailor while it runs`,
     (await page.locator("button:visible", { hasText: "Tailor to a job" }).count()) === 0);
+  check(`[${vp.name}] a tailoring run says it is tailoring the resume`,
+    (await page.locator("p[role=status]:visible", { hasText: "Tailoring the resume…" }).count()) === 1);
   await page.locator("p[role=alert]:visible", { hasText: "came back empty" }).waitFor({ timeout: 15000 });
   check(`[${vp.name}] polling shows the tailoring failure without a reload, existing sets still listed`,
     pollsWhileRunning >= 2 && (await page.locator("text=2 resume sets >> visible=true").count()) >= 1);
   await page.locator("button:visible", { hasText: "Try again" }).click();
-  await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).waitFor({ timeout: 8000 });
+  await page.locator("p[role=status]:visible", { hasText: RUNNING }).waitFor({ timeout: 8000 });
   check(`[${vp.name}] Try again retries the original posting id`,
     calls.filter((c) => c.key === `POST /deliverables/target/${PID}/retry`).length === 1 &&
     calls.filter((c) => c.key === "POST /deliverables/target").length === 1 &&
     !calls.some((c) => c.key === "POST /deliverables/generate"));
   await page.locator("text=3 resume sets >> visible=true").first().waitFor({ timeout: 15000 });
   check(`[${vp.name}] the retried run finishes and the dashboard shows the new set`,
-    (await page.locator("p[role=status]:visible", { hasText: "Generating documents…" }).count()) === 0);
+    (await page.locator("p[role=status]:visible", { hasText: RUNNING }).count()) === 0);
   await ctx.close();
 }
 
@@ -561,7 +606,7 @@ const main = async () => {
   const browser = await chromium.launch();
   try {
     for (const vp of VIEWPORTS) {
-      for (const fn of (process.env.ONLY ? [eval(process.env.ONLY)] : [loginFlow, chatRetry, chatInProgress, chatCommitBetweenReads, chatNewMessage409, chatReplaced, adminStates, adminTargetStartRefreshes, adminStaleResponseIgnored, adminTransientRefreshRecovers, adminTargetLifecycle, documents])) {
+      for (const fn of (process.env.ONLY ? [eval(process.env.ONLY)] : [loginFlow, chatRetry, chatInProgress, chatCommitBetweenReads, chatNewMessage409, chatPollSeesReplacement, chatStatusRefreshFails, chatReplaced, adminStates, adminTargetStartRefreshes, adminStaleResponseIgnored, adminTransientRefreshRecovers, adminTargetLifecycle, documents])) {
         try {
           await fn(browser, vp);
         } catch (e) {

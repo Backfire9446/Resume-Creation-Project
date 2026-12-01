@@ -865,3 +865,91 @@ async def test_profile_generate_slug_rules(client, admin_headers, fake_claude, m
                           json={"role_name": "../../Dental Hygienist"})
     assert r.status_code == 200, r.text
     assert (tmp_path / "dental_hygienist.md").exists()
+
+
+async def test_retrying_a_posting_replaces_its_set_and_keeps_other_postings(client, admin_headers, fake_claude):
+    c, sid = await _session(client, "Zane Retry")
+    fake_claude.script("# base resume", "# prep", "<html>m</html>", "# score")
+    await _generate(client, admin_headers, sid)
+    base_ids = {r.id for r in await _rows(sid, "base")}
+
+    fake_claude.script("# OTHER resume")
+    await _target(client, admin_headers, sid, "Other Co", "Analyst")
+    other = {r.id: r.file_path for r in await _rows(sid, "targeted")}
+    other_pid = (await _sess(sid)).generation_posting_id
+
+    fake_claude.script("# FIRST resume", "# FIRST cover")
+    await _target(client, admin_headers, sid, "Acme", "Lead", cover=True)
+    pid = (await _sess(sid)).generation_posting_id
+    first = {r.id: r.file_path for r in await _rows(sid, "targeted") if r.posting_id == pid}
+    assert len(first) == 4
+
+    # A stale dashboard's Try again on a posting whose run already succeeded.
+    fake_claude.script("# SECOND resume", "# SECOND cover")
+    r = await client.post(f"/api/deliverables/target/{pid}/retry", headers=admin_headers)
+    assert r.status_code == 202, r.text
+    await wait_for_generation_tasks()
+
+    rows = await _rows(sid, "targeted")
+    mine = [r for r in rows if r.posting_id == pid]
+    assert len(mine) == 4 and not set(first) & {r.id for r in mine}
+    assert "SECOND" in open(next(r.file_path for r in mine if r.type == "resume_targeted_md")).read()
+    assert not any(os.path.exists(p) for p in first.values())
+    assert {r.id: r.file_path for r in rows if r.posting_id == other_pid} == other
+    assert all(os.path.exists(p) for p in other.values())
+    assert {r.id for r in await _rows(sid, "base")} == base_ids
+
+
+async def _set_run(sid, status, started, error=None, kind="base"):
+    async with async_session() as db:
+        await db.execute(update(Session).where(Session.id == sid).values(
+            generation_status=status, generation_started_at=started, generation_error=error,
+            generation_kind=kind))
+        await db.commit()
+
+
+async def _listed(client, admin_headers, user_id):
+    r = await client.get("/api/admin/candidates", headers=admin_headers)
+    assert r.status_code == 200
+    return next(x for x in r.json() if x["id"] == str(user_id))
+
+
+async def test_dashboard_shows_latest_failed_run_from_any_session(client, admin_headers):
+    """A failure on an older session must stay visible (with its own session for Try again)
+    even when a newer session ranks as the candidate's best."""
+    c, old = await _session(client, "Ula Twosession")
+    async with async_session() as db:
+        new = Session(user_id=c["id"], phase=3, status="deliverables_generated",
+                      discovery_data={"candidate_name": "Ula Twosession"})
+        db.add(new)
+        await db.commit()
+        new_id = new.id
+    now = datetime.now(timezone.utc)
+    await _set_run(new_id, "done", now - timedelta(minutes=10))
+    await _set_run(old, "failed", now - timedelta(minutes=2), "The AI service was unavailable.")
+    item = await _listed(client, admin_headers, c["id"])
+    assert item["session_id"] == str(new_id)
+    assert item["generation_status"] == "failed"
+    assert item["generation_session_id"] == str(old)
+
+    # A later run supersedes the old failure: it is no longer shown.
+    await _set_run(new_id, "done", now - timedelta(minutes=1))
+    item = await _listed(client, admin_headers, c["id"])
+    assert item["generation_status"] == "done" and item["generation_session_id"] == str(new_id)
+
+
+def test_staging_survives_an_earlier_attempt_vanishing(tmp_path, monkeypatch):
+    from app import deliverables as d
+    assert d._mtime(tmp_path / "gone") is None
+    sid = uuid.uuid4()
+    monkeypatch.setattr(d, "session_dir", lambda _sid: tmp_path / str(_sid))
+
+    def boom(root, stage):
+        raise FileNotFoundError("earlier attempt removed mid-scan")
+    monkeypatch.setattr(d, "_seed_and_reap", boom)
+    with pytest.raises(FileNotFoundError):
+        d._staging(sid, "base")
+    # The new attempt's directory and lock were released, not leaked.
+    assert not d._held_locks
+    assert not (tmp_path / str(sid) / ".staging" / "base").exists() or not any(
+        (tmp_path / str(sid) / ".staging" / "base").iterdir())

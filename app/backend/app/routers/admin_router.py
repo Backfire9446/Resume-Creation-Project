@@ -66,7 +66,14 @@ async def list_candidates(
                 c.sessions,
                 key=lambda s: (STATUS_PRIORITY.get(s.status, 99), -s.created_at.timestamp()),
             )
-        gen = next((s for s in c.sessions if s.generation_status == "running"), best)
+        # The run that needs attention: a live one, else the most recent run if it failed
+        # (whichever session it belongs to), else the best session's state. An older
+        # failure that a later run superseded is not shown.
+        ran = [s for s in c.sessions if s.generation_started_at is not None]
+        latest = max(ran, key=lambda s: s.generation_started_at) if ran else None
+        gen = next((s for s in c.sessions if s.generation_status == "running"), None) or (
+            latest if latest is not None and latest.generation_status == "failed" else best
+        )
         items.append(
             CandidateListItem(
                 id=c.id,
@@ -81,6 +88,7 @@ async def list_candidates(
                 generation_error=gen.generation_error if gen else None,
                 generation_kind=gen.generation_kind if gen else None,
                 generation_posting_id=gen.generation_posting_id if gen else None,
+                generation_session_id=gen.id if gen else None,
             )
         )
     return items

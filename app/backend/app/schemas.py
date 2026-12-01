@@ -48,6 +48,7 @@ class CandidateListItem(BaseModel):
     generation_error: str | None = None
     generation_kind: str | None = None
     generation_posting_id: uuid.UUID | None = None
+    generation_session_id: uuid.UUID | None = None
 
     model_config = {"from_attributes": True}
 

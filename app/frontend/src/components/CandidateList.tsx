@@ -13,6 +13,7 @@ interface Candidate {
   generation_error: string | null;
   generation_kind?: "base" | "targeted" | null;
   generation_posting_id?: string | null;
+  generation_session_id?: string | null;
 }
 
 const PHASE_NAMES = [
@@ -83,9 +84,9 @@ export default function CandidateList({
             onClick={() =>
               c.generation_kind === "targeted" && c.generation_posting_id
                 ? onRetryTargeted(c.generation_posting_id)
-                : onGenerateDeliverables(c.session_id!)
+                : onGenerateDeliverables(c.generation_session_id ?? c.session_id!)
             }
-            className={`rounded-lg bg-ink px-3 py-1.5 text-sm font-medium text-white hover:bg-ink/90 ${FOCUS}`}
+            className={`whitespace-nowrap rounded-lg bg-ink px-3 py-1.5 text-sm font-medium text-white hover:bg-ink/90 ${FOCUS}`}
           >
             Try again
           </button>
@@ -95,7 +96,7 @@ export default function CandidateList({
         c.session_status === "interview_complete" && c.session_id && (
         <button
           onClick={() => onGenerateDeliverables(c.session_id!)}
-          className={`rounded-lg bg-ink px-3 py-1.5 text-sm font-medium text-white hover:bg-ink/90 ${FOCUS}`}
+          className={`whitespace-nowrap rounded-lg bg-ink px-3 py-1.5 text-sm font-medium text-white hover:bg-ink/90 ${FOCUS}`}
         >
           Generate documents
         </button>
@@ -103,7 +104,7 @@ export default function CandidateList({
       {c.session_status === "deliverables_generated" && c.session_id && (
         <button
           onClick={() => navigate("/deliverables")}
-          className={`rounded-lg border border-rule px-3 py-1.5 text-sm font-medium text-ink hover:border-ink ${FOCUS}`}
+          className={`whitespace-nowrap rounded-lg border border-rule px-3 py-1.5 text-sm font-medium text-ink hover:border-ink ${FOCUS}`}
         >
           Documents
         </button>
@@ -113,7 +114,7 @@ export default function CandidateList({
         c.generation_status !== "running" && (
         <button
           onClick={() => onTarget(c)}
-          className={`rounded-lg border border-rule px-3 py-1.5 text-sm font-medium text-ink hover:border-ink ${FOCUS}`}
+          className={`whitespace-nowrap rounded-lg border border-rule px-3 py-1.5 text-sm font-medium text-ink hover:border-ink ${FOCUS}`}
         >
           Tailor to a job
         </button>
@@ -161,7 +162,6 @@ export default function CandidateList({
           <thead>
             <tr className="border-b border-rule text-[13px] font-medium text-slate">
               <th className="px-4 py-3 font-medium">Name</th>
-              <th className="px-4 py-3 font-medium">Username</th>
               <th className="px-4 py-3 font-medium">Phase</th>
               <th className="px-4 py-3 font-medium">Status</th>
               <th className="px-4 py-3 font-medium">Created</th>
@@ -171,8 +171,10 @@ export default function CandidateList({
           <tbody>
             {candidates.map((c) => (
               <tr key={c.id} className="border-b border-rule last:border-b-0">
-                <td className="px-4 py-3 font-semibold text-ink">{c.name}</td>
-                <td className="px-4 py-3 text-slate">{c.username}</td>
+                <td className="px-4 py-3">
+                  <p className="font-semibold text-ink">{c.name}</p>
+                  <p className="break-all text-sm text-slate">{c.username}</p>
+                </td>
                 <td className="px-4 py-3">{phaseOf(c)}</td>
                 <td className="px-4 py-3">
                   <StatusLabel status={c.session_status} />
@@ -183,11 +185,11 @@ export default function CandidateList({
                     </p>
                   )}
                 </td>
-                <td className="px-4 py-3 text-slate">
+                <td className="whitespace-nowrap px-4 py-3 text-slate">
                   {new Date(c.created_at).toLocaleDateString()}
                 </td>
                 <td className="px-4 py-3">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2 lg:flex-nowrap">
                     {actions(c)}
                   </div>
                 </td>
@@ -231,7 +233,9 @@ function GenerationNote({ c }: { c: Candidate }) {
           className="h-2 w-2 animate-pulse rounded-full bg-hl ring-2 ring-ink/20"
           aria-hidden="true"
         />
-        Generating documents…
+        {c.generation_kind === "targeted"
+          ? "Tailoring the resume…"
+          : "Generating documents…"}
       </p>
     );
   if (c.generation_status === "failed")

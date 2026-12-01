@@ -20,6 +20,7 @@ interface Candidate {
   generation_error: string | null;
   generation_kind?: "base" | "targeted" | null;
   generation_posting_id?: string | null;
+  generation_session_id?: string | null;
 }
 
 const POLL_MS = 5000;

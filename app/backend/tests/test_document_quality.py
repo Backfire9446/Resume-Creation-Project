@@ -305,3 +305,21 @@ def test_early_career_writing_target_does_not_apply_to_experienced():
     assert "even if it needs a second page" in rules
     assert _resume_rules(files, "experienced") == "experienced"
     assert _resume_rules(files, None) == "experienced"
+
+
+def test_check_rejects_unconfirmed_linkedin_and_national_phone_formats():
+    contact = {"email": "tessa.okonkwo@example.test", "omitted": ["linkedin", "phone"]}
+    check = _document_check(types.SimpleNamespace(discovery_data={"contact": contact}))
+    assert check("Tessa | linkedin.com/in/tessa-ok") == "linkedin"
+    assert check("[Profile](https://www.LinkedIn.com/in/tessa-ok)") == "linkedin"
+    for local in ("030 12345678", "020-7946-0958", "0161 496 0000"):
+        assert check(f"Call {local}") == "phone", local
+    # Dates, ranges and figures are not phone numbers.
+    for fine in ("01/2020 - 06/2023", "2019 – 2023", "Cut costs 0.5% in Q3", "ISO 9001:2015",
+                 "Managed 0 lost-time incidents across 120 sites"):
+        assert check(f"Tessa {fine}") is None, fine
+
+    confirmed = {"email": "tessa.okonkwo@example.test", "linkedin": "linkedin.com/in/tessa-ok"}
+    check = _document_check(types.SimpleNamespace(discovery_data={"contact": confirmed}))
+    assert check("Tessa | linkedin.com/in/tessa-ok") is None
+    assert check("Tessa | linkedin.com/in/someone-else") == "linkedin"

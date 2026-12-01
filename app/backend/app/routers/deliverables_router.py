@@ -204,14 +204,20 @@ async def trigger_targeting(
         db.add(posting)
         await db.flush()
         posting_id = posting.id
+        # Fenced by the claim: if this request stalled long enough for a retry to take
+        # over, it must not touch the newer run's posting or status.
         await db.execute(
-            update(Session).where(Session.id == session.id).values(generation_posting_id=posting_id)
+            update(Session)
+            .where(Session.id == session.id, Session.generation_started_at == claim)
+            .values(generation_posting_id=posting_id)
         )
         await db.commit()
     except Exception:
         await db.rollback()
         await db.execute(
-            update(Session).where(Session.id == session.id).values(generation_status="idle")
+            update(Session)
+            .where(Session.id == session.id, Session.generation_started_at == claim)
+            .values(generation_status="idle")
         )
         await db.commit()
         raise

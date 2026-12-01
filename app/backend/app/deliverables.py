@@ -382,13 +382,20 @@ async def _commit_set(session_id, items, *, kind, posting_id, replace_base, mark
                         file_path=str(dest), kind=kind, posting_id=posting_id,
                     )
                 )
+            # One set per base and per posting: a new set replaces the one it supersedes,
+            # leaving variants for other postings alone.
             if replace_base:
-                base = (
+                superseded = (
                     Deliverable.session_id == session_id, Deliverable.kind == "base",
                     Deliverable.type.in_(BASE_TYPES),
                 )
-                old_paths = list((await db.execute(select(Deliverable.file_path).where(*base))).scalars().all())
-                await db.execute(delete(Deliverable).where(*base))
+            else:
+                superseded = (
+                    Deliverable.session_id == session_id, Deliverable.kind == kind,
+                    Deliverable.posting_id == posting_id,
+                )
+            old_paths = list((await db.execute(select(Deliverable.file_path).where(*superseded))).scalars().all())
+            await db.execute(delete(Deliverable).where(*superseded))
             db.add_all(rows)
             values = {"generation_status": "done", "generation_error": None}
             if mark_generated:
@@ -457,14 +464,31 @@ def _staging(session_id, run: str) -> Path:
             continue
     else:
         raise DocumentError("Could not prepare a working folder for the documents. Try again.")
-    fd = os.open(stage / _ATTEMPT_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    _held_locks[stage] = fd
+    try:
+        fd = os.open(stage / _ATTEMPT_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _held_locks[stage] = fd
+        _seed_and_reap(root, stage)
+    except BaseException:
+        _release_staging(stage, remove=True)
+        raise
+    return stage
+
+
+def _mtime(p: Path) -> float | None:
+    try:
+        return p.stat().st_mtime if p.is_dir() else None
+    except OSError:  # removed by its own cleanup meanwhile: nothing to reuse
+        return None
+
+
+def _seed_and_reap(root: Path, stage: Path) -> None:
     try:
         entries = [p for p in root.iterdir() if p != stage]
     except OSError:
         entries = []
-    earlier = sorted((p for p in entries if p.is_dir()), key=lambda p: p.stat().st_mtime)
+    dated = [(m, p) for p in entries if (m := _mtime(p)) is not None]
+    earlier = [p for _, p in sorted(dated, key=lambda t: t[0])]
     for prev in earlier:
         for f in prev.glob("*.cache"):
             try:
@@ -481,9 +505,11 @@ def _staging(session_id, run: str) -> Path:
         if lock >= 0:
             os.close(lock)
     for loose in entries:  # files from the pre-attempt layout
-        if not loose.is_dir() and _older_than_stale(loose):
-            loose.unlink(missing_ok=True)
-    return stage
+        try:
+            if not loose.is_dir() and _older_than_stale(loose):
+                loose.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _release_staging(stage: Path, *, remove: bool) -> None:
@@ -770,6 +796,9 @@ _DATA_URI_RE = re.compile(r"data:[\w/+.-]+;base64,[A-Za-z0-9+/=\s]+", re.IGNOREC
 _TAG_RE = re.compile(r"<[^<>]*>")
 # International numbers written with a country code ("+44 20 7946 0958"); the digit
 # count is checked separately so "+30%" or "+2.5" never qualify.
+# National formats with a trunk 0 ("030 12345678", "020-7946-0958"), 9-13 digits.
+_LOCAL_PHONE_RE = re.compile(r"(?<![\w.+/])0\d{1,4}[ \-/]\d{3,4}[ \-]?\d{3,8}(?![\d/])")
+_LINKEDIN_RE = re.compile(r"linkedin\.com", re.IGNORECASE)
 _INTL_PHONE_RE = re.compile(r"(?<![\w+])\+\d{1,3}[ \-(][\d ()\-.]{5,}\d(?!\d)")
 
 
@@ -901,6 +930,13 @@ def _document_check(session):
         for m in _INTL_PHONE_RE.findall(full_l):
             if 8 <= len(re.sub(r"\D", "", m)) <= 15 and not phone_ok(m):
                 return "phone"
+        for m in _LOCAL_PHONE_RE.findall(full_l):
+            if 9 <= len(re.sub(r"\D", "", m)) <= 13 and not phone_ok(m):
+                return "phone"
+        # The confirmed profile URL was removed above; any other LinkedIn link (or any
+        # at all when it was omitted or never given) wasn't confirmed.
+        if _LINKEDIN_RE.search(full_l):
+            return "linkedin"
         return None
 
     return check

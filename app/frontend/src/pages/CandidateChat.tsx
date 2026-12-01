@@ -57,6 +57,9 @@ export default function CandidateChat() {
   const [showJdView, setShowJdView] = useState(false);
   const [newMsgId, setNewMsgId] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  // The interview this page belongs to. Polls never switch to another one: an answer
+  // typed here must only ever be sent to this interview.
+  const sessionRef = useRef<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [replaced, setReplaced] = useState(false);
   const [waiting, setWaiting] = useState(false);
@@ -93,8 +96,16 @@ export default function CandidateChat() {
           // Session first, then messages: once the session reads idle, a messages read
           // that starts after it is guaranteed to include the committed reply.
           const s = await api.get("/chat/session");
-          const m = await api.get("/chat/messages");
           if (gen !== pollGen.current) return; // superseded by a newer poll
+          if (sessionRef.current && s.data.id !== sessionRef.current) {
+            // Another tab started a new interview: stop here, keep the unsent answer local.
+            setWaiting(false);
+            setNotice(null);
+            setReplaced(true);
+            return;
+          }
+          const m = await api.get("/chat/messages");
+          if (gen !== pollGen.current) return;
           const list: Message[] = m.data;
           const serverIds = new Set(list.map((x) => x.client_message_id).filter(Boolean));
           // Keep messages the server never stored (marked failed, Try again) at the end.
@@ -104,6 +115,7 @@ export default function CandidateChat() {
               (x) => x.id.startsWith("local-") && !(x.client_message_id && serverIds.has(x.client_message_id))
             ),
           ]);
+          sessionRef.current = s.data.id;
           setSessionId(s.data.id);
           if (s.data.turn_state === "pending") {
             schedulePoll(attempt + 1);
@@ -145,6 +157,7 @@ export default function CandidateChat() {
           status: sessionRes.data.status,
         });
         setMessages(messagesRes.data);
+        sessionRef.current = sessionRes.data.id;
         setSessionId(sessionRes.data.id);
 
         // A reply may still be in flight (refresh mid-turn): wait for it.
@@ -208,8 +221,6 @@ export default function CandidateChat() {
         res.data,
       ]);
       setNewMsgId(res.data.id);
-      const statusRes = await api.get("/chat/status");
-      setStatus(statusRes.data);
     } catch (err) {
       const e = err as { response?: { status?: number; data?: { code?: string } } };
       const code = e.response?.data?.code;
@@ -225,8 +236,17 @@ export default function CandidateChat() {
         // network error, 503, 422 or anything else: the answer stays in the thread
         markFailed();
       }
+      return;
     } finally {
       setSending(false);
+    }
+    // The answer was saved and replied to. A failed status refresh must not mark it
+    // unsent; the next turn or a reload picks the status up.
+    try {
+      const statusRes = await api.get("/chat/status");
+      setStatus(statusRes.data);
+    } catch {
+      /* keep the previous status */
     }
   };
 
