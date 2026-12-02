@@ -80,6 +80,7 @@ class MessageResponse(BaseModel):
 
 class JobDescriptionUpdate(BaseModel):
     job_description: str = Field(max_length=20000)
+    session_id: uuid.UUID | None = None  # the interview the client is editing
 
 
 class SessionResponse(BaseModel):
@@ -157,3 +158,4 @@ class ProfileGenerateRequest(BaseModel):
 
 class ProfileSelect(BaseModel):
     profile_slug: str
+    session_id: uuid.UUID | None = None

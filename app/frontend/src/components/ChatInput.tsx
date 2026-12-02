@@ -3,9 +3,10 @@ import { useState, useRef, type KeyboardEvent } from "react";
 interface Props {
   onSend: (message: string) => void;
   disabled: boolean;
+  placeholder?: string;
 }
 
-export default function ChatInput({ onSend, disabled }: Props) {
+export default function ChatInput({ onSend, disabled, placeholder = "Type your answer" }: Props) {
   const [text, setText] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -43,7 +44,7 @@ export default function ChatInput({ onSend, disabled }: Props) {
           onChange={(e) => setText(e.target.value)}
           onKeyDown={handleKeyDown}
           onInput={handleInput}
-          placeholder="Type your answer"
+          placeholder={placeholder}
           disabled={disabled}
           rows={1}
           maxLength={8000}

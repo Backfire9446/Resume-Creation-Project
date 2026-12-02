@@ -8,6 +8,7 @@ import ChatInput from "../components/ChatInput";
 import JobDescriptionModal from "../components/JobDescriptionModal";
 import ProfilePickerModal from "../components/ProfilePickerModal";
 import ResumeUploadModal from "../components/ResumeUploadModal";
+import { isSessionReplaced } from "../sessionReplaced";
 
 interface Message {
   id: string;
@@ -188,6 +189,15 @@ export default function CandidateChat() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  // A save hit an interview that was replaced elsewhere: close the setup steps and
+  // show the replaced notice instead of writing onto the newer interview.
+  const handleReplaced = () => {
+    setShowResumeModal(false);
+    setShowProfileModal(false);
+    setShowJdModal(false);
+    setReplaced(true);
+  };
+
   const handleResumeDone = () => {
     setShowResumeModal(false);
     setShowProfileModal(true);
@@ -273,11 +283,13 @@ export default function CandidateChat() {
     try {
       const res = await api.patch("/chat/job-description", {
         job_description: jd,
+        session_id: sessionRef.current ?? undefined,
       });
       setStatus((prev) =>
         prev ? { ...prev, job_description: res.data.job_description } : prev
       );
-    } catch {
+    } catch (err) {
+      if (isSessionReplaced(err)) return handleReplaced();
       // continue anyway
     }
     setShowJdModal(false);
@@ -288,11 +300,13 @@ export default function CandidateChat() {
     try {
       const res = await api.patch("/chat/job-description", {
         job_description: jd,
+        session_id: sessionRef.current ?? undefined,
       });
       setStatus((prev) =>
         prev ? { ...prev, job_description: res.data.job_description } : prev
       );
-    } catch {
+    } catch (err) {
+      if (isSessionReplaced(err)) return handleReplaced();
       // silent
     }
     setShowJdModal(false);
@@ -304,6 +318,15 @@ export default function CandidateChat() {
   };
 
   const handleSend = (content: string) => addAndSend(content);
+
+  // An answer that never reached the interviewer must be resent or discarded before
+  // a new one, or it would silently drop out of the conversation.
+  const last = messages[messages.length - 1];
+  const unsent = last?.role === "user" && last.status === "failed";
+
+  const handleDiscard = (msg: Message) => {
+    setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+  };
 
   const handleRetry = (msg: Message) => {
     if (msg.client_message_id) sendTurn(msg.content, msg.client_message_id);
@@ -331,7 +354,11 @@ export default function CandidateChat() {
     <div className="flex h-screen flex-col bg-paper">
       {/* Resume Upload Modal — shown first for new sessions */}
       {showResumeModal && (
-        <ResumeUploadModal onDone={handleResumeDone} />
+        <ResumeUploadModal
+          onDone={handleResumeDone}
+          sessionId={sessionRef.current}
+          onReplaced={handleReplaced}
+        />
       )}
 
       {/* Profile Picker — shown after resume upload for new sessions */}
@@ -339,6 +366,8 @@ export default function CandidateChat() {
         <ProfilePickerModal
           onSelect={handleProfileDone}
           onSkip={handleProfileDone}
+          sessionId={sessionRef.current}
+          onReplaced={handleReplaced}
         />
       )}
 
@@ -463,6 +492,11 @@ export default function CandidateChat() {
                     ? () => handleRetry(msg)
                     : undefined
                 }
+                onDiscard={
+                  msg.status === "failed" && i === messages.length - 1 && !replaced
+                    ? () => handleDiscard(msg)
+                    : undefined
+                }
                 retryDisabled={sending || waiting}
               />
             ))}
@@ -505,7 +539,11 @@ export default function CandidateChat() {
 
       {/* Input — hide for completed sessions */}
       {!isComplete && !isNewSession && !replaced && (
-        <ChatInput onSend={handleSend} disabled={sending || waiting} />
+        <ChatInput
+          onSend={handleSend}
+          disabled={sending || waiting || unsent}
+          placeholder={unsent ? "Try again or discard your unsent answer first" : undefined}
+        />
       )}
     </div>
   );

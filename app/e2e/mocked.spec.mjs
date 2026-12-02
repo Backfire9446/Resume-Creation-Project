@@ -292,6 +292,50 @@ async function chatReplaced(browser, vp) {
   await ctx.close();
 }
 
+async function chatUnsentBlocksNext(browser, vp) {
+  // An answer that failed must be resent or discarded before the next one, or it would
+  // silently drop out of the interview once its Try again disappears.
+  const { ctx, page, calls } = await open(browser, vp, CANDIDATE, "/chat", chatHandlers({
+    "POST /chat/send": (_r, route) => json(route, 503, { detail: "The AI service is unavailable." }),
+  }));
+  const text = "First answer that never arrived.";
+  await page.getByPlaceholder("Type your answer").fill(text);
+  await page.keyboard.press("Enter");
+  await page.getByText("Not sent.").waitFor({ timeout: 8000 });
+  const box = page.getByPlaceholder("Try again or discard your unsent answer first");
+  check(`[${vp.name}] the input is locked while an answer is unsent`,
+    (await box.count()) === 1 && (await box.isDisabled()));
+  check(`[${vp.name}] the unsent answer offers Try again and Discard`,
+    (await page.getByRole("button", { name: "Try again" }).isVisible())
+    && (await page.getByRole("button", { name: "Discard" }).isVisible()));
+  await shot(page, vp, "chat-unsent-locked");
+  await page.getByRole("button", { name: "Discard" }).click();
+  check(`[${vp.name}] Discard removes the unsent answer and unlocks the input`,
+    (await page.getByText(text).count()) === 0 && (await page.getByText("Not sent.").count()) === 0
+    && (await page.getByPlaceholder("Type your answer").isEnabled()));
+  check(`[${vp.name}] Discard sends nothing`, calls.filter((c) => c.key === "POST /chat/send").length === 1);
+  await ctx.close();
+}
+
+async function chatJobPostingReplaced(browser, vp) {
+  // A stale tab saving a job posting must not write onto the interview that replaced it.
+  const { ctx, page, calls } = await open(browser, vp, CANDIDATE, "/chat", chatHandlers({
+    "PATCH /chat/job-description": (_r, route) =>
+      json(route, 409, { code: "session_replaced", detail: "replaced", message: "replaced" }),
+  }));
+  await page.getByRole("button", { name: "Add job posting" }).click();
+  await page.getByPlaceholder("Paste the full job posting here").fill("HVAC Service Manager, Austin.");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.getByText("This interview was replaced in another tab.").waitFor({ timeout: 8000 });
+  const patch = calls.find((c) => c.key === "PATCH /chat/job-description");
+  check(`[${vp.name}] the job posting save names the interview it was typed in`,
+    patch?.body?.session_id === SESSION.id, JSON.stringify(patch?.body));
+  check(`[${vp.name}] a rejected save closes the dialog and shows the replaced notice`,
+    (await page.getByPlaceholder("Paste the full job posting here").count()) === 0
+    && (await page.getByRole("button", { name: "Reload" }).isVisible()));
+  await ctx.close();
+}
+
 const adminCandidates = (phase) => [
   { id: uuid(21), name: LONG_NAME, username: "max_long_username_example", created_at: NOW, session_id: uuid(31),
     session_status: "interview_complete", session_phase: 3, completed_sets: 0,
@@ -520,7 +564,8 @@ const DELIVERABLES = [
 
 const EVIL_HTML = `<!DOCTYPE html><html><body><h1>Skills</h1>
 <script>window.__pwned = 1; try { window.top.__pwned = 2; window.parent.__pwned = 3; } catch (e) {}</script>
-<img src="x" onerror="try { window.top.__pwned = 4 } catch (e) {}"></body></html>`;
+<img src="x" onerror="try { window.top.__pwned = 4 } catch (e) {}">
+<img src="http://leak.invalid/html.png"><link rel="stylesheet" href="http://leak.invalid/x.css"></body></html>`;
 
 async function documents(browser, vp) {
   const downloads = [];
@@ -542,10 +587,13 @@ async function documents(browser, vp) {
         return json(route, 200, { content: EVIL_HTML, content_type: "text/html", filename: d.filename });
       }
       return json(route, 200, {
-        content: FIXTURE_MD, content_type: "text/markdown", filename: d.filename,
+        content: FIXTURE_MD + "\n\n![leak picture](http://leak.invalid/md.png)\n",
+        content_type: "text/markdown", filename: d.filename,
       });
     },
   });
+  const leaks = [];
+  await ctx.route("http://leak.invalid/**", (route) => { leaks.push(route.request().url()); return route.abort(); });
   await page.getByText("All documents").first().waitFor({ timeout: 8000 });
   const groupTitle = page.getByRole("heading", { level: 3 }).first();
   check(`[${vp.name}] document list shows the long-name group`, (await groupTitle.innerText()).includes("Fernández-Oyelaran"));
@@ -568,6 +616,8 @@ async function documents(browser, vp) {
   });
   check(`[${vp.name}] markdown preview (long name) has no horizontal overflow`,
     Object.values(m).every((x) => x.ok), JSON.stringify(m));
+  check(`[${vp.name}] markdown preview shows image alt text instead of loading it`,
+    (await page.getByText("leak picture").count()) === 1 && (await page.locator(".fixed.inset-0 img").count()) === 0);
   await shot(page, vp, "preview-markdown");
   await page.keyboard.press("Escape");
 
@@ -583,6 +633,7 @@ async function documents(browser, vp) {
   check(`[${vp.name}] preview scripts did not run in the app page`, topPwned === undefined, `window.__pwned=${topPwned}`);
   check(`[${vp.name}] preview scripts did not run inside the frame`, framePwned === undefined || framePwned === "unreachable", String(framePwned));
   await shot(page, vp, "preview-html-sandboxed");
+  check(`[${vp.name}] previews never fetch remote images or styles`, leaks.length === 0, leaks.join(" "));
   await page.keyboard.press("Escape");
 
   // Download link
@@ -606,7 +657,7 @@ const main = async () => {
   const browser = await chromium.launch();
   try {
     for (const vp of VIEWPORTS) {
-      for (const fn of (process.env.ONLY ? [eval(process.env.ONLY)] : [loginFlow, chatRetry, chatInProgress, chatCommitBetweenReads, chatNewMessage409, chatPollSeesReplacement, chatStatusRefreshFails, chatReplaced, adminStates, adminTargetStartRefreshes, adminStaleResponseIgnored, adminTransientRefreshRecovers, adminTargetLifecycle, documents])) {
+      for (const fn of (process.env.ONLY ? [eval(process.env.ONLY)] : [loginFlow, chatRetry, chatInProgress, chatCommitBetweenReads, chatNewMessage409, chatPollSeesReplacement, chatStatusRefreshFails, chatReplaced, chatUnsentBlocksNext, chatJobPostingReplaced, adminStates, adminTargetStartRefreshes, adminStaleResponseIgnored, adminTransientRefreshRecovers, adminTargetLifecycle, documents])) {
         try {
           await fn(browser, vp);
         } catch (e) {

@@ -323,3 +323,24 @@ def test_check_rejects_unconfirmed_linkedin_and_national_phone_formats():
     check = _document_check(types.SimpleNamespace(discovery_data={"contact": confirmed}))
     assert check("Tessa | linkedin.com/in/tessa-ok") is None
     assert check("Tessa | linkedin.com/in/someone-else") == "linkedin"
+
+
+def test_word_conversion_never_embeds_local_files_or_raw_xml(tmp_path, monkeypatch):
+    # Model-written Markdown must not be able to pull server files into a deliverable.
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP-SECRET-VALUE")
+    monkeypatch.setenv("PANDOC_LEAK_CANARY", "CANARY-ENV-VALUE")
+    src = _write(tmp_path, "evil.md", (
+        f"# Jane Doe\n\n![photo]({secret}) ![env](/proc/self/environ) "
+        "![remote](http://127.0.0.1:9/x.png)\n\n"
+        "```{=openxml}\n<w:p><w:r><w:t>RAWXML</w:t></w:r></w:p>\n```\n"
+    ))
+    out = tmp_path / "evil.docx"
+    _pandoc_convert(src, out, TEMPLATE)
+    from zipfile import ZipFile
+    with ZipFile(out) as z:
+        assert not [n for n in z.namelist() if n.startswith("word/media/")]
+        blob = b"".join(z.read(n) for n in z.namelist())
+    assert b"TOP-SECRET-VALUE" not in blob and b"CANARY-ENV-VALUE" not in blob
+    assert b"RAWXML" not in blob
+    assert "photo" in _docx_text(out)  # images degrade to their alt text

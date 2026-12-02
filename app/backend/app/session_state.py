@@ -270,7 +270,10 @@ def validate_updates(
         v = merged["status"]
         has_draft = bool(draft and draft.strip())
         if v == "interview_complete" and phase == 3 and (has_draft or legacy):
-            if session.status not in ("active", "interview_complete"):
+            if "resume_draft" in accepted:
+                # The candidate hasn't seen this draft yet; they approve it on their next message.
+                rejected.append("status_unreviewed_draft")
+            elif session.status not in ("active", "interview_complete"):
                 # e.g. documents were generated while this reply was in flight
                 rejected.append("status")
             else:

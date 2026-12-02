@@ -1,11 +1,14 @@
 import { useRef, useState } from "react";
 import api from "../api";
+import { isSessionReplaced } from "../sessionReplaced";
 
 interface Props {
   onDone: (uploaded: boolean) => void;
+  sessionId?: string | null;
+  onReplaced?: () => void;
 }
 
-export default function ResumeUploadModal({ onDone }: Props) {
+export default function ResumeUploadModal({ onDone, sessionId, onReplaced }: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -24,11 +27,16 @@ export default function ResumeUploadModal({ onDone }: Props) {
     try {
       const form = new FormData();
       form.append("file", file);
+      if (sessionId) form.append("session_id", sessionId);
       await api.post("/chat/resume", form, {
         headers: { "Content-Type": "multipart/form-data" },
       });
       onDone(true);
     } catch (err: unknown) {
+      if (isSessionReplaced(err) && onReplaced) {
+        onReplaced();
+        return;
+      }
       const msg =
         (err as { response?: { data?: { detail?: string } } })?.response?.data
           ?.detail ?? "Upload failed. Try a different file.";
