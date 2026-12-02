@@ -230,3 +230,14 @@ def test_legacy_session_finishes_without_draft_or_question_ids():
         "status": "interview_complete", "approved_resume": "# R"}
     # still no shortcuts outside phase 3
     assert val(sess(phase=2, legacy_flow=True), {"status": "interview_complete"})[0] == {}
+
+
+def test_draft_introduced_in_the_same_reply_is_not_approved():
+    s3 = sess(phase=3, experience_level="experienced", resume_draft="# OLD", approved_resume=None)
+    acc, rej = validate_updates(s3, [{"status": "interview_complete"}],
+                                available_profiles=PROFILES, resume_draft="# NEW")
+    assert acc == {"resume_draft": "# NEW"} and "status_unreviewed_draft" in rej
+    # the same draft repeated unchanged is still approvable
+    acc, _ = validate_updates(s3, [{"status": "interview_complete"}],
+                              available_profiles=PROFILES, resume_draft="# OLD")
+    assert acc == {"status": "interview_complete", "approved_resume": "# OLD"}

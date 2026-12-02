@@ -453,3 +453,38 @@ async def test_discovery_md_not_written_for_deleted_session(client, deliverables
     ghost = Session(id=uuid.uuid4(), user_id=uuid.uuid4(), phase=2, discovery_data={"a": "b"})
     assert await write_discovery_md_if_session_exists(ghost) is False
     assert not os.path.exists(session_dir(ghost.id))
+
+
+async def test_stale_tab_setup_writes_do_not_land_on_the_replacement(client):
+    c = await make_candidate(client, "Stella Stale")
+    h = c["headers"]
+    old = (await _get_session(client, c))["id"]
+    new = (await client.post("/api/chat/new-session", json={"replaces_session_id": old},
+                             headers=h)).json()["id"]
+    assert new != old
+
+    stale = [
+        await client.patch("/api/chat/job-description",
+                           json={"job_description": "OLD JD", "session_id": old}, headers=h),
+        await client.patch("/api/chat/profile",
+                           json={"profile_slug": "icu_nurse", "session_id": old}, headers=h),
+        await client.post("/api/chat/resume", data={"session_id": old},
+                          files={"file": ("r.txt", b"OLD RESUME", "text/plain")}, headers=h),
+    ]
+    for r in stale:
+        assert r.status_code == 409 and r.json()["code"] == "session_replaced"
+    current = await _get_session(client, c)
+    assert current["id"] == new
+    async with async_session() as db:
+        row = await db.get(Session, uuid.UUID(new))
+    assert row.job_description is None and row.profile_slug is None and row.resume_text is None
+
+    # The current tab (and clients that send no id) still save normally.
+    r = await client.patch("/api/chat/job-description",
+                           json={"job_description": "NEW JD", "session_id": new}, headers=h)
+    assert r.status_code == 200 and r.json()["job_description"] == "NEW JD"
+    r = await client.post("/api/chat/resume", data={"session_id": new},
+                          files={"file": ("r.txt", b"NEW RESUME", "text/plain")}, headers=h)
+    assert r.status_code == 200
+    r = await client.patch("/api/chat/profile", json={"profile_slug": "icu_nurse"}, headers=h)
+    assert r.status_code == 200 and r.json()["profile_slug"] == "icu_nurse"

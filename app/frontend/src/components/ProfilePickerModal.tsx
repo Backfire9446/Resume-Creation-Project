@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import api from "../api";
+import { isSessionReplaced } from "../sessionReplaced";
 
 interface Profile {
   slug: string;
@@ -11,9 +12,11 @@ interface Profile {
 interface Props {
   onSelect: (slug: string) => void;
   onSkip: () => void;
+  sessionId?: string | null;
+  onReplaced?: () => void;
 }
 
-export default function ProfilePickerModal({ onSelect, onSkip }: Props) {
+export default function ProfilePickerModal({ onSelect, onSkip, sessionId, onReplaced }: Props) {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -31,9 +34,16 @@ export default function ProfilePickerModal({ onSelect, onSkip }: Props) {
     if (!selected) return;
     setSaving(true);
     try {
-      await api.patch("/chat/profile", { profile_slug: selected });
+      await api.patch("/chat/profile", {
+        profile_slug: selected,
+        session_id: sessionId ?? undefined,
+      });
       onSelect(selected);
-    } catch {
+    } catch (err) {
+      if (isSessionReplaced(err) && onReplaced) {
+        onReplaced();
+        return;
+      }
       // fall through to skip if it fails
       onSkip();
     } finally {

@@ -316,13 +316,28 @@ def _compact_early_career_resume(docx_path: Path) -> None:
         styled.unlink(missing_ok=True)
 
 
+_PANDOC_FILTER = Path(__file__).with_name("pandoc_safe.lua")
+
+
+def _pandoc_env() -> dict[str, str]:
+    # Only what pandoc needs to run: no API keys or database URLs to leak.
+    return {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": "/tmp", "LANG": "C.UTF-8"}
+
+
 def _pandoc_convert(md_path, docx_path, template_path, *, compact_resume: bool = False) -> None:
     try:
         subprocess.run(
-            ["pandoc", str(md_path), "-o", str(docx_path), f"--reference-doc={template_path}"],
+            [
+                "pandoc", str(md_path), "-o", str(docx_path),
+                f"--reference-doc={template_path}",
+                f"--lua-filter={_PANDOC_FILTER}",
+                "--resource-path=/nonexistent",
+            ],
             check=True,
             capture_output=True,
             timeout=30,
+            env=_pandoc_env(),
         )
     except FileNotFoundError as e:
         raise DocumentError("Word conversion failed: pandoc is not installed on the server.") from e

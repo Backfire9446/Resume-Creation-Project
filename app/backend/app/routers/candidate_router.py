@@ -1,10 +1,10 @@
 import asyncio
 import io
-
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import JSONResponse
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -93,6 +93,20 @@ async def get_or_create_session(user: User, db: AsyncSession) -> Session:
 
 def _bump(session: Session) -> None:
     session.version = (session.version or 0) + 1
+
+
+async def _lock_expected_session(user: User, db: AsyncSession, expected: uuid.UUID | None):
+    """Lock the current session for a write. If the client says which interview it is
+    editing and that interview has since been replaced, return a 409 instead."""
+    await get_or_create_session(user, db)
+    result = await db.execute(
+        _current_query(user).with_for_update().execution_options(populate_existing=True)
+    )
+    session = result.scalars().first()
+    if session is None or (expected is not None and expected != session.id):
+        await db.rollback()
+        return None, _json(409, "session_replaced", "This interview was replaced. Reload to continue.")
+    return session, None
 
 
 async def _resolve_stale_turn(db: AsyncSession, session: Session) -> Session:
@@ -393,7 +407,9 @@ async def set_job_description(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_candidate),
 ):
-    session = await get_or_create_session(user, db)
+    session, conflict = await _lock_expected_session(user, db, body.session_id)
+    if conflict:
+        return conflict
     session.job_description = body.job_description
     _bump(session)
     await db.commit()
@@ -450,7 +466,9 @@ async def select_profile(
     user: User = Depends(require_candidate),
 ):
     """Set the profile on the session and advance to Phase 1, skipping Phase 0 conversation."""
-    session = await get_or_create_session(user, db)
+    session, conflict = await _lock_expected_session(user, db, body.session_id)
+    if conflict:
+        return conflict
     session.profile_slug = body.profile_slug
     _bump(session)
     # Advance past Phase 0 — profile is already chosen
@@ -553,6 +571,7 @@ def _extract_txt(content: bytes) -> str:
 @router.post("/resume", response_model=SessionResponse)
 async def upload_resume(
     file: UploadFile = File(...),
+    session_id: uuid.UUID | None = Form(None),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_candidate),
 ):
@@ -596,7 +615,9 @@ async def upload_resume(
     if len(text) > MAX_TEXT_CHARS:
         return _json(422, "text_too_long", "That resume has too much text (over 50,000 characters). Upload a shorter version.")
 
-    session = await get_or_create_session(user, db)
+    session, conflict = await _lock_expected_session(user, db, session_id)
+    if conflict:
+        return conflict
     session.resume_text = text
     _bump(session)
     await db.commit()

@@ -8,6 +8,16 @@ interface Props {
   onClose: () => void;
 }
 
+// Generated documents are untrusted. Only inline styles and embedded data: images/fonts
+// may load, so opening a preview never contacts another server.
+const PREVIEW_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'";
+
+function lockDownHtml(html: string): string {
+  const body = html.replace(/^\s*<!doctype[^>]*>/i, "");
+  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}">${body}`;
+}
+
 function friendlyTitle(filename: string): string {
   return filename.replace(/\.[A-Za-z0-9]+$/, "").replace(/_/g, " ");
 }
@@ -52,14 +62,18 @@ export default function PreviewModal({
             {contentType === "text/html" ? (
               <iframe
                 sandbox=""
-                srcDoc={content}
+                srcDoc={lockDownHtml(content)}
                 title={`${friendlyTitle(filename)} preview`}
                 className="block h-[70vh] min-h-[70vh] w-full border-0 bg-white"
               />
             ) : (
               <div className="md">
                 <ReactMarkdown
-                  components={{ a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" /> }}
+                  components={{
+                    a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+                    // Never fetch images from the preview; show their description instead.
+                    img: ({ alt }) => (alt ? <span>{alt}</span> : null),
+                  }}
                 >{content}</ReactMarkdown>
               </div>
             )}

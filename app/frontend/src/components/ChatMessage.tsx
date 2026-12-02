@@ -9,6 +9,8 @@ interface Props {
   status?: "ok" | "pending" | "failed";
   /** Present only on the last failed message: resends the same client_message_id. */
   onRetry?: () => void;
+  /** Present with onRetry: drops the unsent answer so the candidate can write a new one. */
+  onDiscard?: () => void;
   retryDisabled?: boolean;
 }
 
@@ -19,6 +21,7 @@ export default function ChatMessage({
   isNew = false,
   status = "ok",
   onRetry,
+  onDiscard,
   retryDisabled = false,
 }: Props) {
   const isUser = role === "user";
@@ -47,6 +50,16 @@ export default function ChatMessage({
                   className="rounded px-1.5 py-0.5 font-medium text-ink underline underline-offset-2 hover:text-ink/80 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink disabled:opacity-40"
                 >
                   Try again
+                </button>
+              )}
+              {onDiscard && (
+                <button
+                  type="button"
+                  onClick={onDiscard}
+                  disabled={retryDisabled}
+                  className="rounded px-1.5 py-0.5 font-medium text-slate underline underline-offset-2 hover:text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink disabled:opacity-40"
+                >
+                  Discard
                 </button>
               )}
             </p>
