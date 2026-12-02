@@ -9,6 +9,11 @@ interface Candidate {
   session_status: string | null;
   session_phase: number | null;
   completed_sets: number;
+  generation_status: "idle" | "running" | "failed" | "done";
+  generation_error: string | null;
+  generation_kind?: "base" | "targeted" | null;
+  generation_posting_id?: string | null;
+  generation_session_id?: string | null;
 }
 
 const PHASE_NAMES = [
@@ -25,6 +30,7 @@ interface Props {
   candidates: Candidate[];
   onDelete: (id: string) => void;
   onGenerateDeliverables: (id: string) => void;
+  onRetryTargeted: (postingId: string) => void;
   onTarget: (candidate: Candidate) => void;
 }
 
@@ -44,6 +50,7 @@ export default function CandidateList({
   candidates,
   onDelete,
   onGenerateDeliverables,
+  onRetryTargeted,
   onTarget,
 }: Props) {
   const navigate = useNavigate();
@@ -69,10 +76,27 @@ export default function CandidateList({
 
   const actions = (c: Candidate) => (
     <>
-      {c.session_status === "interview_complete" && c.session_id && (
+      {c.generation_status === "failed" &&
+        c.session_id &&
+        (c.session_status === "interview_complete" ||
+          c.session_status === "deliverables_generated") && (
+          <button
+            onClick={() =>
+              c.generation_kind === "targeted" && c.generation_posting_id
+                ? onRetryTargeted(c.generation_posting_id)
+                : onGenerateDeliverables(c.generation_session_id ?? c.session_id!)
+            }
+            className={`whitespace-nowrap rounded-lg bg-ink px-3 py-1.5 text-sm font-medium text-white hover:bg-ink/90 ${FOCUS}`}
+          >
+            Try again
+          </button>
+        )}
+      {c.generation_status !== "running" &&
+        c.generation_status !== "failed" &&
+        c.session_status === "interview_complete" && c.session_id && (
         <button
           onClick={() => onGenerateDeliverables(c.session_id!)}
-          className={`rounded-lg bg-ink px-3 py-1.5 text-sm font-medium text-white hover:bg-ink/90 ${FOCUS}`}
+          className={`whitespace-nowrap rounded-lg bg-ink px-3 py-1.5 text-sm font-medium text-white hover:bg-ink/90 ${FOCUS}`}
         >
           Generate documents
         </button>
@@ -80,15 +104,17 @@ export default function CandidateList({
       {c.session_status === "deliverables_generated" && c.session_id && (
         <button
           onClick={() => navigate("/deliverables")}
-          className={`rounded-lg border border-rule px-3 py-1.5 text-sm font-medium text-ink hover:border-ink ${FOCUS}`}
+          className={`whitespace-nowrap rounded-lg border border-rule px-3 py-1.5 text-sm font-medium text-ink hover:border-ink ${FOCUS}`}
         >
           Documents
         </button>
       )}
-      {c.session_status === "deliverables_generated" && c.session_id && (
+      {c.session_status === "deliverables_generated" &&
+        c.session_id &&
+        c.generation_status !== "running" && (
         <button
           onClick={() => onTarget(c)}
-          className={`rounded-lg border border-rule px-3 py-1.5 text-sm font-medium text-ink hover:border-ink ${FOCUS}`}
+          className={`whitespace-nowrap rounded-lg border border-rule px-3 py-1.5 text-sm font-medium text-ink hover:border-ink ${FOCUS}`}
         >
           Tailor to a job
         </button>
@@ -113,6 +139,7 @@ export default function CandidateList({
             <p className="break-all text-sm text-slate">{c.username}</p>
             <div className="mt-2 text-[15px]">
               <StatusLabel status={c.session_status} />
+              <GenerationNote c={c} />
               {c.completed_sets > 1 && (
                 <p className="mt-0.5 text-xs text-slate">
                   {c.completed_sets} resume sets
@@ -135,7 +162,6 @@ export default function CandidateList({
           <thead>
             <tr className="border-b border-rule text-[13px] font-medium text-slate">
               <th className="px-4 py-3 font-medium">Name</th>
-              <th className="px-4 py-3 font-medium">Username</th>
               <th className="px-4 py-3 font-medium">Phase</th>
               <th className="px-4 py-3 font-medium">Status</th>
               <th className="px-4 py-3 font-medium">Created</th>
@@ -145,22 +171,25 @@ export default function CandidateList({
           <tbody>
             {candidates.map((c) => (
               <tr key={c.id} className="border-b border-rule last:border-b-0">
-                <td className="px-4 py-3 font-semibold text-ink">{c.name}</td>
-                <td className="px-4 py-3 text-slate">{c.username}</td>
+                <td className="px-4 py-3">
+                  <p className="font-semibold text-ink">{c.name}</p>
+                  <p className="break-all text-sm text-slate">{c.username}</p>
+                </td>
                 <td className="px-4 py-3">{phaseOf(c)}</td>
                 <td className="px-4 py-3">
                   <StatusLabel status={c.session_status} />
+                  <GenerationNote c={c} />
                   {c.completed_sets > 1 && (
                     <p className="mt-0.5 text-xs text-slate">
                       {c.completed_sets} resume sets
                     </p>
                   )}
                 </td>
-                <td className="px-4 py-3 text-slate">
+                <td className="whitespace-nowrap px-4 py-3 text-slate">
                   {new Date(c.created_at).toLocaleDateString()}
                 </td>
                 <td className="px-4 py-3">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2 lg:flex-nowrap">
                     {actions(c)}
                   </div>
                 </td>
@@ -191,4 +220,29 @@ function StatusLabel({ status }: { status: string | null }) {
       {s.label}
     </span>
   );
+}
+
+function GenerationNote({ c }: { c: Candidate }) {
+  if (c.generation_status === "running")
+    return (
+      <p
+        role="status"
+        className="mt-1 inline-flex items-center gap-2 text-sm text-slate"
+      >
+        <span
+          className="h-2 w-2 animate-pulse rounded-full bg-hl ring-2 ring-ink/20"
+          aria-hidden="true"
+        />
+        {c.generation_kind === "targeted"
+          ? "Tailoring the resume…"
+          : "Generating documents…"}
+      </p>
+    );
+  if (c.generation_status === "failed")
+    return (
+      <p role="alert" className="mt-1 max-w-xs text-sm text-danger">
+        {c.generation_error || "Document generation failed. Try again."}
+      </p>
+    );
+  return null;
 }

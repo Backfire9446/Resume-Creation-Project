@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import api from "../api";
 import { useAuth } from "../auth-context";
@@ -16,7 +16,14 @@ interface Candidate {
   session_status: string | null;
   session_phase: number | null;
   completed_sets: number;
+  generation_status: "idle" | "running" | "failed" | "done";
+  generation_error: string | null;
+  generation_kind?: "base" | "targeted" | null;
+  generation_posting_id?: string | null;
+  generation_session_id?: string | null;
 }
+
+const POLL_MS = 5000;
 
 export default function AdminDashboard() {
   const { logout } = useAuth();
@@ -28,20 +35,63 @@ export default function AdminDashboard() {
   const [profileBanner, setProfileBanner] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const loadCandidates = useCallback(async () => {
+  // Every list request gets a sequence number; a response is applied only if it is newer
+  // than the last one applied, so a slow older response can never revert newer state (and
+  // a steady stream of requests can't starve updates: any newer response wins).
+  const reqSeq = useRef(0);
+  const appliedSeq = useRef(0);
+  // After starting a generation, poll until a list requested after the start arrives, even
+  // if the first refresh fails, so the run (and its success or failure) always shows up.
+  const awaitAfter = useRef<number | null>(null);
+  const [awaitingStart, setAwaitingStart] = useState(false);
+
+  const loadCandidates = useCallback(async (): Promise<void> => {
+    const seq = ++reqSeq.current;
     try {
       const res = await api.get("/admin/candidates");
-      setCandidates(res.data);
+      if (seq > appliedSeq.current) {
+        appliedSeq.current = seq;
+        setCandidates(res.data);
+      }
+      if (awaitAfter.current !== null && seq > awaitAfter.current) {
+        awaitAfter.current = null;
+        setAwaitingStart(false);
+      }
     } catch {
-      // handled by interceptor
+      // handled by interceptor; polling (if active) tries again
     } finally {
       setLoading(false);
     }
   }, []);
 
+  // Call before the refresh that follows a start: polling continues until a list
+  // requested after this point arrives.
+  const markStarted = useCallback(() => {
+    awaitAfter.current = reqSeq.current;
+    setAwaitingStart(true);
+  }, []);
+
   useEffect(() => {
     loadCandidates();
   }, [loadCandidates]);
+
+  const anyRunning = candidates.some((c) => c.generation_status === "running");
+  const shouldPoll = anyRunning || awaitingStart;
+  useEffect(() => {
+    if (!shouldPoll) return;
+    // One request at a time: the next poll is scheduled only after the previous finishes.
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      await loadCandidates();
+      if (!stopped) timer = setTimeout(tick, POLL_MS);
+    };
+    timer = setTimeout(tick, POLL_MS);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [shouldPoll, loadCandidates]);
 
   const handleDelete = async (id: string) => {
     if (!confirm("Delete this candidate and all their data?")) return;
@@ -52,8 +102,29 @@ export default function AdminDashboard() {
   const handleGenerate = async (sessionId: string) => {
     try {
       await api.post(`/deliverables/generate?session_id=${sessionId}`);
+      markStarted();
       loadCandidates();
-    } catch {
+    } catch (err: any) {
+      if (err?.response?.status === 409) {
+        markStarted(); // another run holds it: show it and follow it
+        loadCandidates();
+        return;
+      }
+      alert("Failed to trigger generation");
+    }
+  };
+
+  const handleRetryTargeted = async (postingId: string) => {
+    try {
+      await api.post(`/deliverables/target/${postingId}/retry`);
+      markStarted();
+      loadCandidates();
+    } catch (err: any) {
+      if (err?.response?.status === 409) {
+        markStarted();
+        loadCandidates();
+        return;
+      }
       alert("Failed to trigger generation");
     }
   };
@@ -144,6 +215,7 @@ export default function AdminDashboard() {
               candidates={candidates}
               onDelete={handleDelete}
               onGenerateDeliverables={handleGenerate}
+              onRetryTargeted={handleRetryTargeted}
               onTarget={setTargetingCandidate}
             />
           )}
@@ -178,7 +250,9 @@ export default function AdminDashboard() {
           candidateName={targetingCandidate.name}
           onDone={() => {
             setTargetingCandidate(null);
-            setProfileBanner(`Tailored resume generated for ${targetingCandidate.name}.`);
+            markStarted();
+            loadCandidates();
+            setProfileBanner(`Tailored resume started for ${targetingCandidate.name}. It will appear under Documents shortly.`);
           }}
           onClose={() => setTargetingCandidate(null)}
         />
